@@ -1,0 +1,14 @@
+{
+  "type": "plugin",
+  "stage": "experimental",
+  "domain": "speaker_sync",
+  "name": "Speaker Sync",
+  "description": "Measure how much later one speaker plays than another with a phone microphone, and store the correction as each player's sync adjust.",
+  "codeowners": ["@smaniktahla"],
+  "provides": ["other"],
+  "requirements": [],
+  "documentation": "https://github.com/smaniktahla/ma-speaker-sync",
+  "multi_instance": false,
+  "builtin": false,
+  "icon": "tune-vertical"
+}
