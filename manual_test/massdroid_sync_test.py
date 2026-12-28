@@ -373,10 +373,63 @@ async def pick_mic():
     return idx[0]
 
 
+RECORDING_TIMEOUT_MARGIN = 15.0  # seconds beyond the requested duration before giving up
+
+_RECORDING_TIMEOUT_MSG = (
+    "Recording timed out ({elapsed:.0f}s for a {expected:.0f}s capture) — the selected mic "
+    "device likely isn't delivering frames to PortAudio/sounddevice on this system.\n"
+    "Try a different device from the list (prefer 'default' or 'Default Source' over a raw "
+    "alsa_input/alsa_output name — those can be flaky through the PipeWire ALSA plugin).\n"
+    "To test a device directly outside this script:\n"
+    "  python3 -c \"import sounddevice as sd; sd.rec(int(2*48000), 48000, channels=1, device=<idx>); sd.wait(); print('ok')\""
+)
+
+
+def _run_with_timeout(fn, args, timeout):
+    """Run fn(*args) in its own thread and bound the wait to `timeout` seconds.
+
+    Two gotchas ruled out by testing, not assumption:
+    1. asyncio.wait_for() does NOT reliably bound a run_in_executor() call — on timeout it
+       cancels the wrapped future, but a plain OS thread stuck in a blocking C call (like a
+       stuck PortAudio stream) ignores that cancellation, so wait_for can end up waiting for
+       it anyway.
+    2. concurrent.futures.ThreadPoolExecutor doesn't fix that either: Future.result(timeout=)
+       does return/raise on time, but the executor registers an atexit hook that *joins*
+       every worker thread before the process can exit — so the whole script hangs on exit
+       waiting for the stuck thread even after this function has "moved on".
+    A plain daemon threading.Thread is abandoned (not joined) at interpreter exit, so it's
+    the only one of the three that actually lets the process exit promptly. Confirmed with a
+    deliberately-hung worker: this one exits in exactly `timeout` seconds; the other two
+    don't exit at all.
+    """
+    import queue
+    import threading
+    q = queue.Queue(maxsize=1)
+
+    def runner():
+        try:
+            q.put(("ok", fn(*args)))
+        except Exception as e:
+            q.put(("err", e))
+
+    threading.Thread(target=runner, daemon=True).start()
+    try:
+        kind, value = q.get(timeout=timeout)
+    except queue.Empty:
+        raise TimeoutError(f"operation did not complete within {timeout}s")
+    if kind == "err":
+        raise value
+    return value
+
+
 async def calibrate(mic_idx, target_sr, ssh_host, http_port, client_run_calib_play):
     print("\nCalibrating: measuring ambient noise (stay quiet for 2s)...")
     loop = asyncio.get_running_loop()
-    noise, sr = await loop.run_in_executor(None, record_seconds, mic_idx, 2.0, target_sr)
+    try:
+        noise, sr = await loop.run_in_executor(
+            None, _run_with_timeout, record_seconds, (mic_idx, 2.0, target_sr), 2.0 + RECORDING_TIMEOUT_MARGIN)
+    except TimeoutError:
+        raise SystemExit(_RECORDING_TIMEOUT_MSG.format(elapsed=2.0 + RECORDING_TIMEOUT_MARGIN, expected=2.0))
     noise_rms = float(np.sqrt(np.mean(noise ** 2)))
     peak = float(np.max(np.abs(noise)))
     print(f"  ambient noise RMS={noise_rms:.5f}, peak={peak:.5f}")
@@ -391,7 +444,13 @@ async def run_one_pass(client, leader_id, url, mic_idx, sr, run_duration):
     await asyncio.sleep(LEAD_IN)
     await client.player_queues.play_media(leader_id, url)
     await asyncio.sleep(record_duration - LEAD_IN)
-    finish_recording(sd_module)
+    loop = asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(
+            None, _run_with_timeout, finish_recording, (sd_module,), RECORDING_TIMEOUT_MARGIN)
+    except TimeoutError:
+        raise SystemExit(_RECORDING_TIMEOUT_MSG.format(
+            elapsed=record_duration + RECORDING_TIMEOUT_MARGIN, expected=record_duration))
     return frames[:, 0]
 
 
