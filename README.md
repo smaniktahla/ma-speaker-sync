@@ -26,6 +26,7 @@ microphone on https pages and Music Assistant is served over http on the LAN.
 | `speaker_sync/analysis.py` (test signal and offset measurement) | done, 9 unit tests (`python3 -m pytest`) |
 | `speaker_sync/provider.py` plugin skeleton with `speaker_sync/analyse_recording` | written, **not yet run against a live Music Assistant** |
 | `speaker_sync/planner.py` (which delay each speaker gets; base = speakers that cannot be adjusted) | done, 9 unit tests |
+| `speaker_sync/agent_api.py` (job queue for listening posts) and `agent/agent.py` (records and uploads; Windows exe built by CI) | done, 6 unit tests; not yet run with a real microphone |
 | Playing the test signals to two players | todo |
 | Writing the result to the player's delay setting | todo; per protocol, see above (`sendspin_static_delay` first) |
 | Phone client (record and upload), probably in MassDroid | todo |
