@@ -10,10 +10,13 @@ consistent across samples.
 Run it on whatever machine has the mic you want to use (not necessarily the
 MA host). On first run it creates its own virtualenv (.venv next to this
 script) and installs its Python deps into it automatically, then re-execs
-itself there — no manual pip/venv steps needed. The one thing it can't do
-for you: on Debian/Ubuntu, sounddevice needs the system package
-libportaudio2 (`sudo apt install -y libportaudio2`); it'll tell you if
-that's missing. ffmpeg must also be on PATH.
+itself there — no manual pip/venv steps needed. ffmpeg is bundled too, via
+the static-ffmpeg package (downloads a static binary on first use if the
+system doesn't already have one on PATH) — no apt/brew needed for that one.
+The one thing it genuinely can't bundle for you: on Debian/Ubuntu,
+sounddevice's PyPI wheel doesn't ship PortAudio on Linux (unlike macOS/
+Windows, where it does), so the system package libportaudio2 is still needed
+(`sudo apt install -y libportaudio2`); it'll tell you if that's missing.
 
 Reuses the MA token already stored at ~/.config/ma-ytmusic/token if present;
 otherwise logs in interactively and saves its own token.
@@ -33,7 +36,7 @@ from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve()
 VENV_DIR = SCRIPT_PATH.parent / ".venv"
-REQUIRED_PACKAGES = ["music-assistant-client", "aiohttp", "sounddevice", "numpy", "scipy"]
+REQUIRED_PACKAGES = ["music-assistant-client", "aiohttp", "sounddevice", "numpy", "scipy", "static-ffmpeg"]
 
 
 def _venv_python():
@@ -45,7 +48,7 @@ def _venv_is_usable(vpy):
     python3 binary with no pip and no packages. Actually probe for the imports we need."""
     if not vpy.exists():
         return False
-    probe = "import pip, aiohttp, numpy, scipy, sounddevice, music_assistant_client"
+    probe = "import pip, aiohttp, numpy, scipy, sounddevice, music_assistant_client, static_ffmpeg"
     result = subprocess.run([str(vpy), "-c", probe], capture_output=True)
     return result.returncode == 0
 
@@ -123,6 +126,25 @@ def _check_portaudio():
             "On Debian/Ubuntu: sudo apt install -y libportaudio2\n"
             "On macOS: brew install portaudio\n"
             f"(underlying error: {e})"
+        )
+
+
+def _check_ffmpeg():
+    """Make sure ffmpeg is reachable, pulling in a bundled static binary via the static-ffmpeg
+    pip package if the system doesn't have one — no sudo/apt needed for this one. (Unlike
+    libportaudio2, sounddevice's PyPI wheel doesn't bundle PortAudio on Linux, so that one
+    genuinely can't be gotten this way; ffmpeg can.)"""
+    import shutil
+    if shutil.which("ffmpeg") is not None:
+        return
+    import static_ffmpeg
+    static_ffmpeg.add_paths()
+    if shutil.which("ffmpeg") is None:
+        sys.exit(
+            "ffmpeg not found on PATH, and static-ffmpeg has no bundled binary for this "
+            "platform/architecture.\n"
+            "On Debian/Ubuntu: sudo apt install -y ffmpeg\n"
+            "On macOS: brew install ffmpeg"
         )
 
 
@@ -635,6 +657,7 @@ def main():
     ap.add_argument("--out-dir", default=f"sync_test_{int(time.time())}")
     args = ap.parse_args()
     _check_portaudio()
+    _check_ffmpeg()
     asyncio.run(main_async(args))
 
 

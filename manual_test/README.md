@@ -12,7 +12,7 @@ between two separate devices required.
 ## Usage
 
 ```bash
-# Debian/Ubuntu: a system library sounddevice needs, and venv support (name varies by Python version)
+# Debian/Ubuntu: the one system library that genuinely can't be pip-bundled, plus venv support
 sudo apt install -y libportaudio2 python3-venv
 
 python3 massdroid_sync_test.py
@@ -21,9 +21,12 @@ python3 massdroid_sync_test.py
 The script creates its own `.venv` next to itself and installs its Python deps into it on first
 run, then re-execs itself there — no manual `pip`/`venv` steps needed. It also detects and rebuilds
 a broken/partial venv (e.g. left over from a system missing `ensurepip`) rather than trying to run
-with it. `libportaudio2` is the one thing it can't install for you (needs `sudo`); it'll tell you if
-that's missing. Set `MASSDROID_SYNC_NO_VENV=1` to skip the self-venv and use the current
-interpreter's packages instead.
+with it. ffmpeg is bundled too, via the `static-ffmpeg` package (downloads a static binary on first
+use if the system doesn't already have one on PATH) — no `apt`/`brew` needed for that one.
+`libportaudio2` is the one thing that genuinely can't be gotten this way: `sounddevice`'s PyPI
+wheel bundles PortAudio on macOS/Windows but not on Linux, where it links the system `.so` — needs
+`sudo` once; it'll tell you if that's missing. Set `MASSDROID_SYNC_NO_VENV=1` to skip the self-venv
+and use the current interpreter's packages instead.
 
 Reuses the MA token at `~/.config/ma-ytmusic/token` if present (same convention as
 `scripts/exp_trial.py`); otherwise logs in interactively once and saves its own token.
