@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""MassDroid speaker-sync test: end-to-end wizard.
+
+Logs into Music Assistant, lets you pick a baseline speaker and a comparison
+speaker, groups them, enumerates and calibrates a local mic, then plays
+several chirp-marked samples on the group while recording locally, matched-
+filtering each recording to measure the inter-speaker delay and whether it's
+consistent across samples.
+
+Run it on whatever machine has the mic you want to use (not necessarily the
+MA host). Needs: pip install music-assistant-client aiohttp sounddevice
+numpy scipy (and system libportaudio2 for sounddevice, plus ffmpeg on PATH).
+
+Reuses the MA token already stored at ~/.config/ma-ytmusic/token if present;
+otherwise logs in interactively and saves its own token.
+
+Usage (uses the bundled public-domain track, fetched from GitHub if not local):
+  python3 massdroid_sync_test.py
+
+  python3 massdroid_sync_test.py --music /path/to/song.mp3,/path/to/other.mp3
+"""
+import argparse
+import asyncio
+import getpass
+import subprocess
+import sys
+import os
+import time
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+from scipy.io import wavfile
+from scipy.signal import resample
+
+import aiohttp
+from music_assistant_client.client import MusicAssistantClient
+from music_assistant_client.auth_helpers import login as ma_login
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from audio_sync_gen import generate_track
+from audio_sync_analyze import analyze
+
+# This repo already stores a working MA token here for ma-ytmusic-login / exp_trial.py;
+# reuse it so this script doesn't need its own separate login.
+SHARED_TOKEN_PATH = Path.home() / ".config" / "ma-ytmusic" / "token"
+OWN_TOKEN_PATH = Path.home() / ".config" / "mass-sync-test" / "token"
+REMOTE_DIR = "/tmp/mass-sync-test"
+LEAD_IN = 2.0   # s of recording before triggering playback
+TAIL = 3.0      # s of recording after expected end
+MIN_TRACK_SECONDS = 32.0  # MA treats a URL under ~30s (or untagged) as a sound_effect, not a track
+GITHUB_ASSET_BASE = "https://raw.githubusercontent.com/smaniktahla/ma-speaker-sync/main/manual_test/assets"
+DEFAULT_MUSIC_ASSET = "bach_aria.mp3"
+ASSET_CACHE_DIR = Path.home() / ".cache" / "mass-sync-test"
+
+
+# ---------- small menu helper ----------
+
+def choose(items, label_fn, prompt):
+    for i, it in enumerate(items):
+        print(f"  [{i}] {label_fn(it)}")
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw.isdigit() and 0 <= int(raw) < len(items):
+            return items[int(raw)]
+        print("invalid choice, try again")
+
+
+# ---------- MA auth ----------
+
+def ma_url(host, port):
+    return f"http://{host}:{port}"
+
+
+def load_token():
+    for path in (SHARED_TOKEN_PATH, OWN_TOKEN_PATH):
+        if path.exists():
+            return path.read_text().strip()
+    return None
+
+
+def save_token(token):
+    OWN_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OWN_TOKEN_PATH.write_text(token)
+    OWN_TOKEN_PATH.chmod(0o600)
+
+
+def resolve_music_asset(music_arg):
+    """Local path as given, or the bundled default, downloaded from GitHub if not present locally."""
+    if music_arg:
+        return music_arg
+    local = Path(__file__).resolve().parent / "assets" / DEFAULT_MUSIC_ASSET
+    if local.exists():
+        return str(local)
+    ASSET_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = ASSET_CACHE_DIR / DEFAULT_MUSIC_ASSET
+    if not cached.exists():
+        url = f"{GITHUB_ASSET_BASE}/{DEFAULT_MUSIC_ASSET}"
+        print(f"fetching default music bed from {url} -> {cached}")
+        urllib.request.urlretrieve(url, cached)
+    return str(cached)
+
+
+def tag_as_flac(wav_path, flac_path, title):
+    """Re-encode to FLAC with artist/title/album tags, padding to MIN_TRACK_SECONDS if needed.
+
+    MA classifies an untagged or sub-30s URL as a sound_effect (plays ~15ms, no audio) rather
+    than a track on a group queue; a tagged FLAC >= MIN_TRACK_SECONDS avoids that.
+    """
+    sr, data = wavfile.read(wav_path)
+    duration = len(data) / sr
+    if duration < MIN_TRACK_SECONDS:
+        pad = np.zeros(int((MIN_TRACK_SECONDS - duration) * sr), dtype=data.dtype)
+        data = np.concatenate([data, pad])
+        wavfile.write(wav_path, sr, data)
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path),
+         "-metadata", f"title={title}",
+         "-metadata", "artist=MassDroid Sync Test",
+         "-metadata", "album=MassDroid Sync Test",
+         str(flac_path)],
+        check=True,
+    )
+
+
+async def ensure_token(host, port, force_login):
+    token = None if force_login else load_token()
+    if token:
+        return token
+    print(f"\nLogging into Music Assistant at {host}:{port}")
+    username = input("MA username: ")
+    password = getpass.getpass("MA password: ")
+    async with aiohttp.ClientSession() as session:
+        user, token = await ma_login(ma_url(host, port), username, password, session)
+    save_token(token)
+    print(f"logged in as {user.display_name or username}, token saved to {OWN_TOKEN_PATH}\n")
+    return token
+
+
+# ---------- remote file serving on the MA host ----------
+
+def deploy_and_serve(ssh_host, local_file, remote_name, http_port, first_call):
+    subprocess.run(["ssh", ssh_host, f"mkdir -p {REMOTE_DIR}"], check=True)
+    subprocess.run(["scp", "-q", str(local_file), f"{ssh_host}:{REMOTE_DIR}/{remote_name}"], check=True)
+    if first_call:
+        subprocess.run(
+            ["ssh", ssh_host, f"pkill -f 'http.server {http_port}' 2>/dev/null; true"], check=False
+        )
+        subprocess.run(
+            ["ssh", ssh_host,
+             f"cd {REMOTE_DIR} && nohup python3 -m http.server {http_port} > http.log 2>&1 & disown"],
+            check=True,
+        )
+        time.sleep(1)
+    out = subprocess.run(["ssh", ssh_host, "hostname -I"], capture_output=True, text=True, check=True)
+    ip = out.stdout.split()[0]
+    return f"http://{ip}:{http_port}/{remote_name}"
+
+
+def stop_remote_server(ssh_host, http_port):
+    subprocess.run(["ssh", ssh_host, f"pkill -f 'http.server {http_port}'"], check=False)
+
+
+# ---------- local mic recording ----------
+
+def record_seconds(device_idx, seconds, target_sr):
+    import sounddevice as sd
+    dev_info = sd.query_devices(device_idx)
+    dev_sr = int(dev_info["default_samplerate"])
+    try:
+        buf = sd.rec(int(seconds * target_sr), samplerate=target_sr, channels=1,
+                     device=device_idx, dtype="float32")
+        sd.wait()
+        return buf[:, 0], target_sr
+    except Exception:
+        buf = sd.rec(int(seconds * dev_sr), samplerate=dev_sr, channels=1,
+                      device=device_idx, dtype="float32")
+        sd.wait()
+        n_target = int(len(buf) * target_sr / dev_sr)
+        return resample(buf[:, 0], n_target), target_sr
+
+
+def start_recording(device_idx, seconds, target_sr):
+    """Non-blocking: returns (sd_module, frames) ; call finish_recording() after."""
+    import sounddevice as sd
+    frames = sd.rec(int(seconds * target_sr), samplerate=target_sr, channels=1,
+                     device=device_idx, dtype="float32")
+    return sd, frames
+
+
+def finish_recording(sd_module):
+    sd_module.wait()
+
+
+def save_wav(path, sr, data):
+    wavfile.write(str(path), sr, data.astype(np.float32))
+
+
+# ---------- wizard steps ----------
+
+async def pick_speakers(client):
+    players = list(client.players)
+    if not players:
+        raise SystemExit("no players found on this Music Assistant server")
+    print("\nAvailable players/groups:")
+    baseline = choose(players, lambda p: p.display_name or p.name, "Pick BASELINE speaker (speaker 1)")
+    rest = [p for p in players if p.player_id != baseline.player_id]
+    comparison = choose(rest, lambda p: p.display_name or p.name, "Pick COMPARISON speaker (speaker 2)")
+    return baseline, comparison
+
+
+def pick_mic():
+    import sounddevice as sd
+    devices = sd.query_devices()
+    inputs = [(i, d) for i, d in enumerate(devices) if d["max_input_channels"] > 0]
+    if not inputs:
+        raise SystemExit("no audio input devices found on this host — run this script on the "
+                          "machine with the mic you want to use")
+    print("\nAvailable input devices:")
+    idx = choose(inputs, lambda item: f"{item[1]['name']} ({item[1]['max_input_channels']} ch, "
+                                       f"{int(item[1]['default_samplerate'])} Hz)",
+                 "Pick microphone")
+    return idx[0]
+
+
+def calibrate(mic_idx, target_sr, ssh_host, http_port, client_run_calib_play):
+    print("\nCalibrating: measuring ambient noise (stay quiet for 2s)...")
+    noise, sr = record_seconds(mic_idx, 2.0, target_sr)
+    noise_rms = float(np.sqrt(np.mean(noise ** 2)))
+    peak = float(np.max(np.abs(noise)))
+    print(f"  ambient noise RMS={noise_rms:.5f}, peak={peak:.5f}")
+    if peak > 0.5:
+        print("  WARNING: ambient level is high relative to full scale — check mic gain/placement")
+    return noise_rms
+
+
+async def run_one_pass(client, leader_id, url, mic_idx, sr, run_duration):
+    record_duration = LEAD_IN + run_duration + TAIL
+    sd_module, frames = start_recording(mic_idx, record_duration, sr)
+    await asyncio.sleep(LEAD_IN)
+    await client.player_queues.play_media(leader_id, url)
+    await asyncio.sleep(record_duration - LEAD_IN)
+    finish_recording(sd_module)
+    return frames[:, 0]
+
+
+async def main_async(args):
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    token = await ensure_token(args.ma_host, args.ma_port, args.login)
+
+    async with aiohttp.ClientSession() as session:
+        client = MusicAssistantClient(ma_url(args.ma_host, args.ma_port), session, token=token)
+        await client.connect()
+        ready = asyncio.Event()
+        listen_task = asyncio.create_task(client.start_listening(ready))
+        await ready.wait()
+
+        baseline, comparison = await pick_speakers(client)
+        print(f"\nBaseline (speaker 1): {baseline.display_name or baseline.name}")
+        print(f"Comparison (speaker 2): {comparison.display_name or comparison.name}")
+
+        mic_idx = pick_mic()
+        sr = args.samplerate
+
+        print(f"\nGrouping {comparison.display_name or comparison.name} into "
+              f"{baseline.display_name or baseline.name}'s group...")
+        await client.players.group(comparison.player_id, baseline.player_id)
+        await asyncio.sleep(1)
+
+        # calibration round-trip: a single chirp on the group, check it's detectable.
+        # Track must be >= MIN_TRACK_SECONDS and tagged, or MA treats the URL as a
+        # sound_effect and cuts it off at ~15ms with no audio (see docs/experiment-2026-12-27.md).
+        chirp_ref = out_dir / "chirp_ref.wav"
+        calib_wav_local = out_dir / "calib.wav"
+        calib_flac = out_dir / "calib.flac"
+        generate_track(str(calib_wav_local), str(chirp_ref), duration=MIN_TRACK_SECONDS,
+                        interval=MIN_TRACK_SECONDS, samplerate=sr)
+        deploy_and_serve(args.ma_ssh_host, chirp_ref, "chirp_ref.wav", args.http_port, first_call=True)
+        calibrate(mic_idx, sr, args.ma_ssh_host, args.http_port, None)
+
+        tag_as_flac(calib_wav_local, calib_flac, "MassDroid Sync Calibration")
+        calib_url = deploy_and_serve(args.ma_ssh_host, calib_flac, "calib.flac", args.http_port, first_call=False)
+        print("Running calibration chirp on the group...")
+        calib_rec = await run_one_pass(client, baseline.player_id, calib_url, mic_idx, sr, MIN_TRACK_SECONDS)
+        calib_wav = out_dir / "calib_recording.wav"
+        save_wav(calib_wav, sr, calib_rec)
+        rows, deltas = analyze(str(calib_wav), str(chirp_ref), interval=MIN_TRACK_SECONDS,
+                                start_offset=LEAD_IN, out_csv=str(out_dir / "calib_results.csv"))
+        if not rows or len(rows[0]["peak_times_s"].split(";")) < 2:
+            print("\nCalibration did NOT detect two distinct speaker peaks.")
+            print("Check mic placement/gain, or that both speakers are audibly playing, then rerun.")
+            await client.players.ungroup(comparison.player_id)
+            listen_task.cancel()
+            return
+        print(f"Calibration OK — detected skew {rows[0]['pairwise_deltas_ms']} ms\n")
+
+        input(">>> Make the room quiet, then press Enter to run the full test... ")
+
+        if args.music:
+            music_files = [resolve_music_asset(m.strip()) for m in args.music.split(",")]
+        else:
+            music_files = [resolve_music_asset(None)]
+        run_duration = max(args.duration, MIN_TRACK_SECONDS)
+        all_run_means = []
+        for i in range(args.runs):
+            music = music_files[i % len(music_files)]
+            track_wav = out_dir / f"run_{i}_track.wav"
+            track_flac = out_dir / f"run_{i}_track.flac"
+            generate_track(str(track_wav), str(chirp_ref), run_duration, args.interval,
+                            samplerate=sr, music=music, music_gain=args.music_gain)
+            tag_as_flac(track_wav, track_flac, f"MassDroid Sync Test {i}")
+            url = deploy_and_serve(args.ma_ssh_host, track_flac, f"run_{i}_track.flac", args.http_port, first_call=False)
+
+            print(f"\n[run {i+1}/{args.runs}] playing "
+                  f"{Path(music).name if music else '(chirps only)'}...")
+            rec = await run_one_pass(client, baseline.player_id, url, mic_idx, sr, run_duration)
+            rec_wav = out_dir / f"run_{i}_recording.wav"
+            save_wav(rec_wav, sr, rec)
+
+            rows, deltas = analyze(str(rec_wav), str(chirp_ref), interval=args.interval,
+                                    start_offset=LEAD_IN, out_csv=str(out_dir / f"run_{i}_results.csv"))
+            if deltas:
+                run_mean = float(np.mean(deltas))
+                all_run_means.append(run_mean)
+                print(f"  run {i+1} mean skew: {run_mean:.2f} ms ({len(deltas)} bursts)")
+            else:
+                print(f"  run {i+1}: no peaks detected")
+
+        try:
+            await client.players.stop(baseline.player_id)
+        except Exception:
+            pass
+        await client.players.ungroup(comparison.player_id)
+        listen_task.cancel()
+
+    stop_remote_server(args.ma_ssh_host, args.http_port)
+
+    print("\n=== Summary ===")
+    if all_run_means:
+        print(f"{len(all_run_means)}/{args.runs} runs measured a skew")
+        print(f"per-run means (ms): {[round(m, 2) for m in all_run_means]}")
+        print(f"overall mean {np.mean(all_run_means):.2f} ms, stdev {np.std(all_run_means):.2f} ms")
+        if np.std(all_run_means) > 5:
+            print("stdev > 5ms across runs — skew doesn't look consistent, investigate")
+        else:
+            print("skew is consistent across runs")
+    else:
+        print("no runs produced a measurable skew — check results in", out_dir)
+    print(f"all recordings/results saved under {out_dir}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ma-host", default="10.10.10.105")
+    ap.add_argument("--ma-port", type=int, default=8095)
+    ap.add_argument("--ma-ssh-host", default="ai1", help="ssh alias for the MA host")
+    ap.add_argument("--http-port", type=int, default=8799)
+    ap.add_argument("--login", action="store_true", help="force re-login even if a token is saved")
+    ap.add_argument("--music", help="comma-separated audio files to rotate through across runs "
+                                     "(default: downloads a public-domain track from this repo on GitHub)")
+    ap.add_argument("--music-gain", type=float, default=0.6)
+    ap.add_argument("--duration", type=float, default=45.0,
+                     help=f"seconds per run (clamped up to {MIN_TRACK_SECONDS:.0f}s minimum, "
+                          "below which MA won't treat the URL as a real track)")
+    ap.add_argument("--interval", type=float, default=8.0, help="seconds between chirps within a run")
+    ap.add_argument("--runs", type=int, default=4)
+    ap.add_argument("--samplerate", type=int, default=48000)
+    ap.add_argument("--out-dir", default=f"sync_test_{int(time.time())}")
+    args = ap.parse_args()
+    asyncio.run(main_async(args))
+
+
+if __name__ == "__main__":
+    main()
