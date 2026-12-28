@@ -545,6 +545,16 @@ async def main_async(args):
         target, created_by_us = await pick_target(client)
         print(f"\nTesting on: {target.name}")
 
+        # "Don't stop the music" (autoplay_enabled on the queue) appends similar tracks once
+        # the test track ends, leaving speakers playing random songs after the run — see
+        # docs/experiment-2026-12-27.md finding #2. Turn it off for the duration, restore
+        # whatever it was before in cleanup().
+        queue = client.player_queues.get(target.player_id)
+        autoplay_was_on = bool(queue and queue.autoplay_enabled)
+        if autoplay_was_on:
+            print("Turning off \"Don't stop the music\" on this queue for the test...")
+            await client.player_queues.dont_stop_the_music(target.player_id, False)
+
         async def cleanup():
             # Runs on normal completion AND on Ctrl-C / any exception (see the try/finally
             # below) — otherwise a Ctrl-C mid-run leaves the speakers playing and, if we
@@ -554,6 +564,12 @@ async def main_async(args):
                 await client.players.stop(target.player_id)
             except Exception:
                 pass
+            if autoplay_was_on:
+                try:
+                    await client.player_queues.dont_stop_the_music(target.player_id, True)
+                    print("Restored \"Don't stop the music\" on this queue")
+                except Exception as e:
+                    print(f"Warning: could not restore \"Don't stop the music\": {e}")
             if created_by_us:
                 try:
                     await client.players.remove_group_player(target.player_id)
