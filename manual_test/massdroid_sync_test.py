@@ -8,8 +8,12 @@ filtering each recording to measure the inter-speaker delay and whether it's
 consistent across samples.
 
 Run it on whatever machine has the mic you want to use (not necessarily the
-MA host). Needs: pip install music-assistant-client aiohttp sounddevice
-numpy scipy (and system libportaudio2 for sounddevice, plus ffmpeg on PATH).
+MA host). On first run it creates its own virtualenv (.venv next to this
+script) and installs its Python deps into it automatically, then re-execs
+itself there — no manual pip/venv steps needed. The one thing it can't do
+for you: on Debian/Ubuntu, sounddevice needs the system package
+libportaudio2 (`sudo apt install -y libportaudio2`); it'll tell you if
+that's missing. ffmpeg must also be on PATH.
 
 Reuses the MA token already stored at ~/.config/ma-ytmusic/token if present;
 otherwise logs in interactively and saves its own token.
@@ -18,16 +22,79 @@ Usage (uses the bundled public-domain track, fetched from GitHub if not local):
   python3 massdroid_sync_test.py
 
   python3 massdroid_sync_test.py --music /path/to/song.mp3,/path/to/other.mp3
+
+Set MASSDROID_SYNC_NO_VENV=1 to skip the self-venv and use the current
+interpreter's packages instead.
 """
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve()
+VENV_DIR = SCRIPT_PATH.parent / ".venv"
+REQUIRED_PACKAGES = ["music-assistant-client", "aiohttp", "sounddevice", "numpy", "scipy"]
+
+
+def _venv_python():
+    return VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
+
+
+def _venv_is_usable(vpy):
+    """A venv python that exists isn't enough — ensurepip can fail partway and leave a
+    python3 binary with no pip and no packages. Actually probe for the imports we need."""
+    if not vpy.exists():
+        return False
+    probe = "import pip, aiohttp, numpy, scipy, sounddevice, music_assistant_client"
+    result = subprocess.run([str(vpy), "-c", probe], capture_output=True)
+    return result.returncode == 0
+
+
+def _ensure_venv():
+    """Re-exec this script inside a local .venv, creating/provisioning it on first run."""
+    if os.environ.get("MASSDROID_SYNC_NO_VENV"):
+        return
+    if Path(sys.prefix).resolve() == VENV_DIR.resolve():
+        return  # already running inside the target venv
+
+    vpy = _venv_python()
+    if not _venv_is_usable(vpy):
+        if VENV_DIR.exists():
+            print(f"Existing {VENV_DIR} is incomplete/broken — recreating it...")
+            import shutil
+            shutil.rmtree(VENV_DIR)
+        print(f"First run: creating a virtualenv at {VENV_DIR} and installing dependencies...")
+        pyver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        try:
+            subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True)
+        except subprocess.CalledProcessError:
+            sys.exit(
+                "Could not create a virtualenv (ensurepip missing). On Debian/Ubuntu, try:\n"
+                f"  sudo apt install -y {pyver}-venv\n"
+                "(or the generic 'python3-venv' package), then rerun this script."
+            )
+        try:
+            subprocess.run([str(vpy), "-m", "pip", "install", "-q", "--upgrade", "pip"], check=True)
+            subprocess.run([str(vpy), "-m", "pip", "install", "-q", *REQUIRED_PACKAGES], check=True)
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"Failed installing dependencies into {VENV_DIR}: {e}\n"
+                      f"Fix the error above, then delete {VENV_DIR} and rerun.")
+        if not _venv_is_usable(vpy):
+            sys.exit(f"Virtualenv at {VENV_DIR} still isn't usable after setup — "
+                     "delete it and rerun, or investigate the pip install output above.")
+    sys.stdout.flush()  # os.execv replaces this process without flushing Python's buffers
+    sys.stderr.flush()
+    os.execv(str(vpy), [str(vpy), str(SCRIPT_PATH)] + sys.argv[1:])
+
+
+_ensure_venv()
+
+# Everything below only runs once we're inside the venv (or MASSDROID_SYNC_NO_VENV is set).
 import argparse
 import asyncio
 import getpass
-import subprocess
-import sys
-import os
 import time
 import urllib.request
-from pathlib import Path
 
 import numpy as np
 from scipy.io import wavfile
@@ -37,9 +104,24 @@ import aiohttp
 from music_assistant_client.client import MusicAssistantClient
 from music_assistant_client.auth_helpers import login as ma_login
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, str(SCRIPT_PATH.parent))
 from audio_sync_gen import generate_track
 from audio_sync_analyze import analyze
+
+
+def _check_portaudio():
+    try:
+        import sounddevice  # noqa: F401
+    except OSError as e:
+        if "PortAudio" not in str(e):
+            raise
+        sys.exit(
+            "PortAudio library not found.\n"
+            "On Debian/Ubuntu: sudo apt install -y libportaudio2\n"
+            "On macOS: brew install portaudio\n"
+            f"(underlying error: {e})"
+        )
+
 
 # This repo already stores a working MA token here for ma-ytmusic-login / exp_trial.py;
 # reuse it so this script doesn't need its own separate login.
@@ -369,6 +451,7 @@ def main():
     ap.add_argument("--samplerate", type=int, default=48000)
     ap.add_argument("--out-dir", default=f"sync_test_{int(time.time())}")
     args = ap.parse_args()
+    _check_portaudio()
     asyncio.run(main_async(args))
 
 

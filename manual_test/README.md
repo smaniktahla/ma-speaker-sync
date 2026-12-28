@@ -12,18 +12,18 @@ between two separate devices required.
 ## Usage
 
 ```bash
-# Debian/Ubuntu: libportaudio2 is needed by sounddevice
-sudo apt install -y libportaudio2
-
-python3 -m venv .venv
-source .venv/bin/activate
-pip install music-assistant-client aiohttp sounddevice numpy scipy
+# Debian/Ubuntu: a system library sounddevice needs, and venv support (name varies by Python version)
+sudo apt install -y libportaudio2 python3-venv
 
 python3 massdroid_sync_test.py
 ```
 
-(`pip install --break-system-packages` works too if you'd rather skip the venv, but it risks
-touching the system Python install — the venv is the safer default on externally-managed systems.)
+The script creates its own `.venv` next to itself and installs its Python deps into it on first
+run, then re-execs itself there — no manual `pip`/`venv` steps needed. It also detects and rebuilds
+a broken/partial venv (e.g. left over from a system missing `ensurepip`) rather than trying to run
+with it. `libportaudio2` is the one thing it can't install for you (needs `sudo`); it'll tell you if
+that's missing. Set `MASSDROID_SYNC_NO_VENV=1` to skip the self-venv and use the current
+interpreter's packages instead.
 
 Reuses the MA token at `~/.config/ma-ytmusic/token` if present (same convention as
 `scripts/exp_trial.py`); otherwise logs in interactively once and saves its own token.
