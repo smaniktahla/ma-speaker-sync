@@ -26,9 +26,23 @@ microphone on https pages and Music Assistant is served over http on the LAN.
 | `speaker_sync/analysis.py` (test signal and offset measurement) | done, 9 unit tests (`python3 -m pytest`) |
 | `speaker_sync/provider.py` plugin skeleton with `speaker_sync/analyse_recording` | written, **not yet run against a live Music Assistant** |
 | Playing the test signals to two players | todo |
-| Writing the result to each player's `sync_adjust` | todo; the sign convention of `sync_adjust` must be checked first |
+| Writing the result to the player's delay setting | todo; per protocol, see above (`sendspin_static_delay` first) |
 | Phone client (record and upload), probably in MassDroid | todo |
 | Repeat measurements over time (Cast and DLNA latency can change per session) | todo |
+
+## What can be adjusted, per protocol (checked against Music Assistant 2.11.3 on 2026-12-27)
+
+The plugin can only correct a speaker that has a delay setting, and that depends on the protocol it plays over:
+
+| Protocol | Delay setting | Notes |
+| --- | --- | --- |
+| Sendspin (native clients such as the MassDroid TV, and **Cast speakers through the Sendspin bridge**) | `sendspin_static_delay`, 0 to 5000 ms (`sendspin_bridge_static_delays` for bridged players) | Timestamped playback, so speakers can be aligned. Only a positive delay exists, so the *earlier* speaker is delayed to match the later one. |
+| AirPlay, Squeezelite | `sync_adjust`, -500 to 500 ms | Read by those two providers only. |
+| Chromecast (native), DLNA | none | Music Assistant's Universal Group plays the same audio on them "but not in sync"; there is nothing to write. A DLNA-only speaker (for example an amplifier) cannot be aligned by any plugin. |
+
+Every Cast speaker on the author's server also exposes Sendspin, so measuring and aligning Cast speakers means using their Sendspin output.
+
+Open questions for the first real experiment: does the static delay change what is heard when the speakers play inside a Universal Group, or only inside a Sendspin group; and how to tell the two speakers' arrivals apart in one recording (per-channel sweeps, or a second pass with one speaker muted).
 
 ## Loading it into Music Assistant
 
