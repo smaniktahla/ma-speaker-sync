@@ -545,84 +545,87 @@ async def main_async(args):
         target, created_by_us = await pick_target(client)
         print(f"\nTesting on: {target.name}")
 
-        async def cleanup_group():
+        async def cleanup():
+            # Runs on normal completion AND on Ctrl-C / any exception (see the try/finally
+            # below) — otherwise a Ctrl-C mid-run leaves the speakers playing and, if we
+            # created a temporary group, leaves that group behind too.
+            print("\nCleaning up (stopping playback, removing any temporary group)...")
+            try:
+                await client.players.stop(target.player_id)
+            except Exception:
+                pass
             if created_by_us:
                 try:
                     await client.players.remove_group_player(target.player_id)
                     print(f"Removed temporary group '{target.name}'")
                 except Exception as e:
                     print(f"Warning: could not remove temporary group '{target.name}': {e}")
-
-        sr = args.samplerate
-        mic_idx, mic_channels = await pick_mic(sr)
-
-        # calibration round-trip: a single chirp on the group, check it's detectable.
-        # Track must be >= MIN_TRACK_SECONDS and tagged, or MA treats the URL as a
-        # sound_effect and cuts it off at ~15ms with no audio (see docs/experiment-2026-12-27.md).
-        chirp_ref = out_dir / "chirp_ref.wav"
-        calib_wav_local = out_dir / "calib.wav"
-        calib_flac = out_dir / "calib.flac"
-        generate_track(str(calib_wav_local), str(chirp_ref), duration=MIN_TRACK_SECONDS,
-                        interval=MIN_TRACK_SECONDS, samplerate=sr)
-        deploy_and_serve(args.ma_ssh_host, chirp_ref, "chirp_ref.wav", args.http_port, first_call=True)
-        await calibrate(mic_idx, mic_channels, sr, args.ma_ssh_host, args.http_port, None)
-
-        tag_as_flac(calib_wav_local, calib_flac, "MassDroid Sync Calibration")
-        calib_url = deploy_and_serve(args.ma_ssh_host, calib_flac, "calib.flac", args.http_port, first_call=False)
-        print("Running calibration chirp on the group...")
-        calib_rec = await run_one_pass(client, target.player_id, calib_url, mic_idx, mic_channels, sr, MIN_TRACK_SECONDS)
-        calib_wav = out_dir / "calib_recording.wav"
-        save_wav(calib_wav, sr, calib_rec)
-        rows, deltas = analyze(str(calib_wav), str(chirp_ref), interval=MIN_TRACK_SECONDS,
-                                start_offset=LEAD_IN, out_csv=str(out_dir / "calib_results.csv"))
-        if not rows or len(rows[0]["peak_times_s"].split(";")) < 2:
-            print("\nCalibration did NOT detect two distinct speaker peaks.")
-            print("Check mic placement/gain, or that both speakers are audibly playing, then rerun.")
-            await cleanup_group()
+            stop_remote_server(args.ma_ssh_host, args.http_port)
             listen_task.cancel()
-            return
-        print(f"Calibration OK — detected skew {rows[0]['pairwise_deltas_ms']} ms\n")
 
-        await ainput(">>> Make the room quiet, then press Enter to run the full test... ")
-
-        if args.music:
-            music_files = [resolve_music_asset(m.strip()) for m in args.music.split(",")]
-        else:
-            music_files = [resolve_music_asset(None)]
-        run_duration = max(args.duration, MIN_TRACK_SECONDS)
         all_run_means = []
-        for i in range(args.runs):
-            music = music_files[i % len(music_files)]
-            track_wav = out_dir / f"run_{i}_track.wav"
-            track_flac = out_dir / f"run_{i}_track.flac"
-            generate_track(str(track_wav), str(chirp_ref), run_duration, args.interval,
-                            samplerate=sr, music=music, music_gain=args.music_gain)
-            tag_as_flac(track_wav, track_flac, f"MassDroid Sync Test {i}")
-            url = deploy_and_serve(args.ma_ssh_host, track_flac, f"run_{i}_track.flac", args.http_port, first_call=False)
-
-            print(f"\n[run {i+1}/{args.runs}] playing "
-                  f"{Path(music).name if music else '(chirps only)'}...")
-            rec = await run_one_pass(client, target.player_id, url, mic_idx, mic_channels, sr, run_duration)
-            rec_wav = out_dir / f"run_{i}_recording.wav"
-            save_wav(rec_wav, sr, rec)
-
-            rows, deltas = analyze(str(rec_wav), str(chirp_ref), interval=args.interval,
-                                    start_offset=LEAD_IN, out_csv=str(out_dir / f"run_{i}_results.csv"))
-            if deltas:
-                run_mean = float(np.mean(deltas))
-                all_run_means.append(run_mean)
-                print(f"  run {i+1} mean skew: {run_mean:.2f} ms ({len(deltas)} bursts)")
-            else:
-                print(f"  run {i+1}: no peaks detected")
-
         try:
-            await client.players.stop(target.player_id)
-        except Exception:
-            pass
-        await cleanup_group()
-        listen_task.cancel()
+            sr = args.samplerate
+            mic_idx, mic_channels = await pick_mic(sr)
 
-    stop_remote_server(args.ma_ssh_host, args.http_port)
+            # calibration round-trip: a single chirp on the group, check it's detectable.
+            # Track must be >= MIN_TRACK_SECONDS and tagged, or MA treats the URL as a
+            # sound_effect and cuts it off at ~15ms with no audio (see docs/experiment-2026-12-27.md).
+            chirp_ref = out_dir / "chirp_ref.wav"
+            calib_wav_local = out_dir / "calib.wav"
+            calib_flac = out_dir / "calib.flac"
+            generate_track(str(calib_wav_local), str(chirp_ref), duration=MIN_TRACK_SECONDS,
+                            interval=MIN_TRACK_SECONDS, samplerate=sr)
+            deploy_and_serve(args.ma_ssh_host, chirp_ref, "chirp_ref.wav", args.http_port, first_call=True)
+            await calibrate(mic_idx, mic_channels, sr, args.ma_ssh_host, args.http_port, None)
+
+            tag_as_flac(calib_wav_local, calib_flac, "MassDroid Sync Calibration")
+            calib_url = deploy_and_serve(args.ma_ssh_host, calib_flac, "calib.flac", args.http_port, first_call=False)
+            print("Running calibration chirp on the group...")
+            calib_rec = await run_one_pass(client, target.player_id, calib_url, mic_idx, mic_channels, sr, MIN_TRACK_SECONDS)
+            calib_wav = out_dir / "calib_recording.wav"
+            save_wav(calib_wav, sr, calib_rec)
+            rows, deltas = analyze(str(calib_wav), str(chirp_ref), interval=MIN_TRACK_SECONDS,
+                                    start_offset=LEAD_IN, out_csv=str(out_dir / "calib_results.csv"))
+            if not rows or len(rows[0]["peak_times_s"].split(";")) < 2:
+                print("\nCalibration did NOT detect two distinct speaker peaks.")
+                print("Check mic placement/gain, or that both speakers are audibly playing, then rerun.")
+                return
+
+            print(f"Calibration OK — detected skew {rows[0]['pairwise_deltas_ms']} ms\n")
+
+            await ainput(">>> Make the room quiet, then press Enter to run the full test... ")
+
+            if args.music:
+                music_files = [resolve_music_asset(m.strip()) for m in args.music.split(",")]
+            else:
+                music_files = [resolve_music_asset(None)]
+            run_duration = max(args.duration, MIN_TRACK_SECONDS)
+            for i in range(args.runs):
+                music = music_files[i % len(music_files)]
+                track_wav = out_dir / f"run_{i}_track.wav"
+                track_flac = out_dir / f"run_{i}_track.flac"
+                generate_track(str(track_wav), str(chirp_ref), run_duration, args.interval,
+                                samplerate=sr, music=music, music_gain=args.music_gain)
+                tag_as_flac(track_wav, track_flac, f"MassDroid Sync Test {i}")
+                url = deploy_and_serve(args.ma_ssh_host, track_flac, f"run_{i}_track.flac", args.http_port, first_call=False)
+
+                print(f"\n[run {i+1}/{args.runs}] playing "
+                      f"{Path(music).name if music else '(chirps only)'}...")
+                rec = await run_one_pass(client, target.player_id, url, mic_idx, mic_channels, sr, run_duration)
+                rec_wav = out_dir / f"run_{i}_recording.wav"
+                save_wav(rec_wav, sr, rec)
+
+                rows, deltas = analyze(str(rec_wav), str(chirp_ref), interval=args.interval,
+                                        start_offset=LEAD_IN, out_csv=str(out_dir / f"run_{i}_results.csv"))
+                if deltas:
+                    run_mean = float(np.mean(deltas))
+                    all_run_means.append(run_mean)
+                    print(f"  run {i+1} mean skew: {run_mean:.2f} ms ({len(deltas)} bursts)")
+                else:
+                    print(f"  run {i+1}: no peaks detected")
+        finally:
+            await cleanup()
 
     print("\n=== Summary ===")
     if all_run_means:

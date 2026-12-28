@@ -57,3 +57,8 @@ inter-speaker skew and whether it's consistent run to run.
 Test tracks are padded to >= 32s and tagged (artist/title/album) before being served to MA — a URL
 under ~30s or without tags gets classified as a `sound_effect` and cut off at ~15ms with no audio,
 per `docs/experiment-2026-12-27.md`.
+
+Ctrl-C at any point stops playback and removes any temporary group before exiting (verified: a
+`finally` block wraps the whole picking/calibration/run-loop section, and `asyncio.run()` does
+deliver the cancellation to it on SIGINT) — it won't leave a speaker playing or a temporary group
+dangling.
