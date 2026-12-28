@@ -33,20 +33,24 @@ microphone on https pages and Music Assistant is served over http on the LAN.
 
 ## What can be adjusted, per protocol (checked against Music Assistant 2.11.3 on 2026-12-27)
 
-The plugin can only correct a speaker that has a delay setting, and that depends on the protocol it plays over:
+Music Assistant has a native delay setting for some protocols only, but a delay can be given to **every** speaker:
 
-| Protocol | Delay setting | Notes |
+| Protocol | How the plugin delays it | Notes |
 | --- | --- | --- |
-| Sendspin (native clients such as the MassDroid TV, and **Cast speakers through the Sendspin bridge**) | `sendspin_static_delay`, 0 to 5000 ms (`sendspin_bridge_static_delays` for bridged players) | Timestamped playback, so speakers can be aligned. Only a positive delay exists, so the *earlier* speaker is delayed to match the later one. |
+| Sendspin (native clients such as the MassDroid TV, and Cast speakers through the Sendspin bridge) | `sendspin_static_delay`, 0 to 5000 ms (`sendspin_bridge_static_delays` for bridged players) | Timestamped playback, so speakers can be aligned. |
 | AirPlay, Squeezelite | `sync_adjust`, -500 to 500 ms | Read by those two providers only. |
-| Chromecast (native), DLNA | none | Music Assistant's Universal Group plays the same audio on them "but not in sync"; there is nothing to write. A DLNA-only speaker (for example an amplifier) cannot be aligned by any plugin. |
+| Anything else (native Cast, **DLNA** amplifiers and TVs) | a convolution impulse response that is one click N samples in (`speaker_sync/delay_ir.py`), attached to the speaker's DSP | Music Assistant's DSP has no delay stage but has a convolution stage. Verified with Music Assistant's own ffmpeg: 50, 120 and 450 ms came out as exactly 2400, 5760 and 21600 samples at unity level, in about 26 ms of processing per 4 s of audio. API: `config/dsp_irs/upload`, `config/players/dsp/save`. |
 
-Every Cast speaker on the author's server also exposes Sendspin, so measuring and aligning Cast speakers means using their Sendspin output.
+Every delay is positive only (it can make a speaker later, not earlier). Music Assistant's Universal Group plays the same
+audio on different protocols "but not in sync", so without this a DLNA amp next to a Cast speaker always drifts.
+
+What is still unknown is not the delay but the **repeatability**: how much a speaker's own start-up and buffering vary
+from one play to the next. The plugin measures that by repeating the measurement.
 
 ### How the plugin decides what to change (`speaker_sync/planner.py`, tested)
 
-Speakers whose protocol has no delay setting (DLNA, native Cast) are **fixed**: they are the base. Adjustable ones are
-moved to meet the base. A Sendspin delay can only add time, so an adjustable speaker that is *earlier* than the base is
+A speaker that can be delayed is *adjustable*. Every speaker is now, through the impulse-response delay, but a speaker the
+user chooses not to touch (or whose DSP cannot be used) is marked **fixed** and becomes the base; adjustable ones are moved to meet it. A Sendspin delay can only add time, so an adjustable speaker that is *earlier* than the base is
 delayed, and one that is *later* has the delay it already has reduced (never below zero). If a speaker is still late at
 zero delay, the plan says by how many milliseconds instead of pretending it is fixed. With no fixed speaker in the group,
 the slowest speaker is the base. Two fixed speakers cannot be aligned to each other; the plan reports the gap.
