@@ -152,9 +152,17 @@ def test_guided_test_prompts_twice_and_says_the_gain_is_good():
 
 
 def test_guided_test_says_lower_when_the_voice_clips_or_the_quiet_room_is_loud():
-    assert "LOWER the gain: your voice is clipping" in _run_guided(_tone(20), _wav_of([32767, -32768] * 4000))[0]
-    assert "quiet room already reads loud" in _run_guided(_tone(9000), _tone(12000))[0]
+    assert "LOWER the gain by about" in _run_guided(_tone(20), _wav_of([32767, -32768] * 4000))[0]
+    assert "LOWER the gain by about" in _run_guided(_tone(9000), _tone(12000))[0]
 
 
 def test_guided_test_says_raise_when_it_barely_hears_you():
     assert "RAISE the gain" in _run_guided(_tone(1), _tone(300))[0]
+
+
+def test_the_users_own_numbers_get_a_concrete_reduction():
+    """Quiet room -34 dBFS and speech peaking at -1.5 dBFS: lower by about 16 dB (the quiet-room target decides)."""
+    quiet = {"rms_dbfs": -34.2, "peak_dbfs": -21.1, "dc_percent": 0.0, "clipped_percent": 0.0}
+    speech = {"rms_dbfs": -18.1, "peak_dbfs": -1.5, "dc_percent": 0.0, "clipped_percent": 0.0}
+    text = " ".join(agent.verdict(quiet, speech))
+    assert "LOWER the gain by about 16 dB" in text and "Mic Boost" in text

@@ -88,32 +88,38 @@ def level_dbfs(wav: bytes) -> float:
 
 
 def describe_level(st: dict) -> str:
-    lines = [f"Level {st['rms_dbfs']:.1f} dBFS RMS, peak {st['peak_dbfs']:.1f} dBFS, constant offset {st['dc_percent']:.1f}%, "
-             f"clipped samples {st['clipped_percent']:.2f}%"]
+    line = (f"Level {st['rms_dbfs']:.1f} dBFS RMS, peak {st['peak_dbfs']:.1f} dBFS, constant offset {st['dc_percent']:.1f}%, "
+            f"clipped samples {st['clipped_percent']:.2f}%")
     if st["clipped_percent"] > 0.05 or st["peak_dbfs"] > -1.0:
-        lines.append("TOO LOUD: the recording clips. Lower Capture / Mic Boost in alsamixer (F4), then try again.")
+        line += "\nThis recording clips."
     elif st["rms_dbfs"] < -70:
-        lines.append("It hears almost nothing: raise Capture/Mic Boost, or choose another input with --device.")
-    else:
-        lines.append("OK. For a quiet room expect about -60 to -45 RMS; speech or a clap should peak around -20 to -6.")
+        line += "\nIt hears almost nothing."
     if st["dc_percent"] > 10:
-        lines.append("(The large constant offset is harmless: the timing analysis removes it.)")
-    return "\n".join(lines)
+        line += "\n(The large constant offset is harmless: the timing analysis removes it.)"
+    return line
+
+
+QUIET_TARGET_DBFS = -50.0      # a quiet room's RMS after adjusting
+SPEECH_PEAK_TARGET_DBFS = -12.0
 
 
 def verdict(quiet: dict, speech: dict) -> list[str]:
     """What to do about the gain, from a silent recording and a speaking one."""
     out = []
     snr = speech["rms_dbfs"] - quiet["rms_dbfs"]
-    out.append(f"Speech is {snr:.0f} dB above the room's background (a gap of 25 dB or more is what we want).")
-    if speech["clipped_percent"] > 0.05 or speech["peak_dbfs"] > -1.0:
-        out.append("-> LOWER the gain: your voice is clipping. In alsamixer (F4) reduce Capture and Mic Boost.")
-    elif quiet["rms_dbfs"] > -40:
-        out.append("-> LOWER the gain: the quiet room already reads loud, so the input is amplifying its own noise.")
+    out.append(f"Quiet room {quiet['rms_dbfs']:.0f} dBFS (aim for about -60 to -45), your voice peaks at {speech['peak_dbfs']:.0f} dBFS "
+               f"(aim for about -20 to -6), {snr:.0f} dB between them.")
+    too_loud = speech["clipped_percent"] > 0.05 or speech["peak_dbfs"] > -3.0 or quiet["rms_dbfs"] > -40
+    if too_loud:
+        down = max(quiet["rms_dbfs"] - QUIET_TARGET_DBFS, speech["peak_dbfs"] - SPEECH_PEAK_TARGET_DBFS, 3.0)
+        out.append(f"-> LOWER the gain by about {down:.0f} dB. In alsamixer (F4), first lower Mic Boost (each step is usually 10 dB), "
+                   "then Capture for the rest.")
     elif speech["peak_dbfs"] < -30 or quiet["rms_dbfs"] < -75:
-        out.append("-> RAISE the gain a little (Capture / Mic Boost in alsamixer), or pick another input with --device.")
-    elif snr < 25:
-        out.append("-> The mic works but the room is noisy or the gain is too low. Raise Capture a notch, or move closer.")
+        up = SPEECH_PEAK_TARGET_DBFS - speech["peak_dbfs"]
+        out.append(f"-> RAISE the gain by about {max(up, 3):.0f} dB (Mic Boost, then Capture), or pick another input with --device.")
+    elif snr < 20:
+        out.append("-> The levels are fine but your voice is not far above the room's noise. Move the laptop closer to the "
+                   "sound or reduce noise nearby (fan, fridge).")
     else:
         out.append("-> GAIN IS GOOD. You can start the agent.")
     return out
