@@ -57,6 +57,24 @@ the slowest speaker is the base. Two fixed speakers cannot be aligned to each ot
 
 Open questions for the first real experiment: does the static delay change what is heard when the speakers play inside a Universal Group, or only inside a Sendspin group; and how to tell the two speakers' arrivals apart in one recording (per-channel sweeps, or a second pass with one speaker muted).
 
+## Listening posts: periodic recalibration from a fixed microphone
+
+Idea (Salil, 2026-12-27): a host with a permanently connected microphone checks the room now and then and corrects drift,
+so nobody holds a phone.
+
+- **Agent on the host.** A tiny Linux program (arecord or PipeWire plus the plugin's analysis) that asks the plugin for
+  jobs, records, and uploads. It also removes the browser-needs-HTTPS problem. Homelab hosts that already have a
+  microphone: the office kiosk (CN60 webcam mic) and the kitchen kiosk (N5105).
+- **A listening post covers only the speakers it can hear**, so the plugin keeps a map of post to speakers (zone).
+- **When it runs:** only when nothing is playing and outside quiet hours, using short, quiet sweeps. A later step can
+  measure *while music plays* by correlating the room recording with the stream Music Assistant is sending, which needs no
+  test sound at all.
+- **What it fixes and what it cannot:** slow drift and changed device latency (Wi-Fi, firmware, a speaker moved), by
+  rewriting the speaker's delay. A speaker whose start-up jitter differs on every play cannot be corrected by an
+  occasional check; the plugin keeps the history of each speaker's offset so that jitter is measured, not guessed.
+- **Applying a change mid-track** may restart that speaker's stream (a DSP change does), so a correction waits for a
+  pause between tracks.
+
 ## Loading it into Music Assistant
 
 Music Assistant 2.11 has no custom-provider folder that I could find. Plan: bind-mount the
