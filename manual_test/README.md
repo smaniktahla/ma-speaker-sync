@@ -12,9 +12,18 @@ between two separate devices required.
 ## Usage
 
 ```bash
+# Debian/Ubuntu: libportaudio2 is needed by sounddevice
+sudo apt install -y libportaudio2
+
+python3 -m venv .venv
+source .venv/bin/activate
 pip install music-assistant-client aiohttp sounddevice numpy scipy
+
 python3 massdroid_sync_test.py
 ```
+
+(`pip install --break-system-packages` works too if you'd rather skip the venv, but it risks
+touching the system Python install — the venv is the safer default on externally-managed systems.)
 
 Reuses the MA token at `~/.config/ma-ytmusic/token` if present (same convention as
 `scripts/exp_trial.py`); otherwise logs in interactively once and saves its own token.
