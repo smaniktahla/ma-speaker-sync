@@ -87,7 +87,10 @@ def _ensure_venv():
     os.execv(str(vpy), [str(vpy), str(SCRIPT_PATH)] + sys.argv[1:])
 
 
-_ensure_venv()
+if __name__ == "__main__":
+    # Only re-exec/bootstrap when actually run as a script — importing this module (e.g. from
+    # a test, or another tool) must never trigger a venv rebuild or a re-exec into the wizard.
+    _ensure_venv()
 
 # Everything below only runs once we're inside the venv (or MASSDROID_SYNC_NO_VENV is set).
 import argparse
@@ -285,9 +288,9 @@ async def pick_speakers(client):
     if not players:
         raise SystemExit("no players found on this Music Assistant server")
     print("\nAvailable players/groups:")
-    baseline = choose(players, lambda p: p.display_name or p.name, "Pick BASELINE speaker (speaker 1)")
+    baseline = choose(players, lambda p: p.name, "Pick BASELINE speaker (speaker 1)")
     rest = [p for p in players if p.player_id != baseline.player_id]
-    comparison = choose(rest, lambda p: p.display_name or p.name, "Pick COMPARISON speaker (speaker 2)")
+    comparison = choose(rest, lambda p: p.name, "Pick COMPARISON speaker (speaker 2)")
     return baseline, comparison
 
 
@@ -340,14 +343,14 @@ async def main_async(args):
         await ready.wait()
 
         baseline, comparison = await pick_speakers(client)
-        print(f"\nBaseline (speaker 1): {baseline.display_name or baseline.name}")
-        print(f"Comparison (speaker 2): {comparison.display_name or comparison.name}")
+        print(f"\nBaseline (speaker 1): {baseline.name}")
+        print(f"Comparison (speaker 2): {comparison.name}")
 
         mic_idx = pick_mic()
         sr = args.samplerate
 
-        print(f"\nGrouping {comparison.display_name or comparison.name} into "
-              f"{baseline.display_name or baseline.name}'s group...")
+        print(f"\nGrouping {comparison.name} into "
+              f"{baseline.name}'s group...")
         await client.players.group(comparison.player_id, baseline.player_id)
         await asyncio.sleep(1)
 
