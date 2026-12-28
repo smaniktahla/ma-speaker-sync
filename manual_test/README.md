@@ -62,3 +62,30 @@ Ctrl-C at any point stops playback and removes any temporary group before exitin
 `finally` block wraps the whole picking/calibration/run-loop section, and `asyncio.run()` does
 deliver the cancellation to it on SIGINT) — it won't leave a speaker playing or a temporary group
 dangling.
+
+## autotune_delay.py
+
+Goes one step further than measuring: picks a group member whose provider isn't
+sendspin/airplay/squeezelite (those have their own delay settings, not this one) and iteratively
+corrects its timing using Music Assistant's convolution-impulse-response DSP mechanism
+(`config/dsp_irs/upload` + `config/players/dsp/save` — confirmed live against this server; not
+wrapped by the installed `music-assistant-client` version, called directly via `send_command`).
+Reuses `speaker_sync/delay_ir.py` for the impulse response itself.
+
+**Unlike `massdroid_sync_test.py`, this leaves its change in place — it does not revert on
+exit.** That's the point: it's making a real, lasting correction to your speaker's DSP config,
+not just measuring.
+
+It first applies a large, easily-recognized test delay (300ms) to identify which of the two
+measured chirp peaks belongs to the member being tuned, then iterates: measure skew, compute a
+new delay, upload+attach it, re-measure. Peak identity is tracked by predicted absolute position
+each step, not by sort order — the earlier/later slot can swap between measurements (confirmed:
+a naive "which slot moved more" comparison gives the wrong answer once the pre-existing skew
+exceeds about half the probe delay, which real measurements on this setup have shown happens).
+Delay is additive-only (can't go negative), so a member that's already *later* than the other
+by more than it can remove by zeroing its own delay will correctly report that it can't fully
+converge, rather than oscillating.
+
+```bash
+python3 autotune_delay.py
+```
