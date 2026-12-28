@@ -290,13 +290,28 @@ def save_wav(path, sr, data):
 # ---------- wizard steps ----------
 
 async def pick_speakers(client):
-    players = list(client.players)
-    if not players:
+    all_players = list(client.players)
+    if not all_players:
         raise SystemExit("no players found on this Music Assistant server")
+
+    unavailable = [p for p in all_players if not p.available]
+    players = [p for p in all_players if p.available]
+    if not players:
+        raise SystemExit("no available players — every player MA reports is currently offline")
+    if unavailable:
+        print(f"\n(hiding {len(unavailable)} unavailable/offline player(s), not shown below: "
+              f"{', '.join(p.name for p in unavailable)})")
+
+    def label(p):
+        # disambiguate same-named players (MA can list duplicates/stale registrations)
+        if sum(1 for q in players if q.name == p.name) > 1:
+            return f"{p.name} [{p.player_id}]"
+        return p.name
+
     print("\nAvailable players/groups:")
-    baseline = await choose(players, lambda p: p.name, "Pick BASELINE speaker (speaker 1)")
+    baseline = await choose(players, label, "Pick BASELINE speaker (speaker 1)")
     rest = [p for p in players if p.player_id != baseline.player_id]
-    comparison = await choose(rest, lambda p: p.name, "Pick COMPARISON speaker (speaker 2)")
+    comparison = await choose(rest, label, "Pick COMPARISON speaker (speaker 2)")
     return baseline, comparison
 
 
