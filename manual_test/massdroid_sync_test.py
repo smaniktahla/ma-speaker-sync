@@ -230,26 +230,35 @@ async def ensure_token(host, port, force_login):
 
 # ---------- remote file serving on the MA host ----------
 
+SSH_TIMEOUT = 20  # a hung ssh/scp call should fail loudly, never block forever
+
+
 def deploy_and_serve(ssh_host, local_file, remote_name, http_port, first_call):
-    subprocess.run(["ssh", ssh_host, f"mkdir -p {REMOTE_DIR}"], check=True)
-    subprocess.run(["scp", "-q", str(local_file), f"{ssh_host}:{REMOTE_DIR}/{remote_name}"], check=True)
+    subprocess.run(["ssh", ssh_host, f"mkdir -p {REMOTE_DIR}"], check=True, timeout=SSH_TIMEOUT)
+    subprocess.run(["scp", "-q", str(local_file), f"{ssh_host}:{REMOTE_DIR}/{remote_name}"],
+                    check=True, timeout=SSH_TIMEOUT)
     if first_call:
         subprocess.run(
-            ["ssh", ssh_host, f"pkill -f 'http.server {http_port}' 2>/dev/null; true"], check=False
+            ["ssh", ssh_host, f"pkill -f 'http.server {http_port}' 2>/dev/null; true"],
+            check=False, timeout=SSH_TIMEOUT,
         )
+        # `nohup cmd & disown` reliably hangs the ssh client itself (confirmed: it never
+        # returns even with stdout/stderr redirected, because stdin/the pty channel stays
+        # open). `ssh -f` is the standard fix: it backgrounds the ssh process itself right
+        # after auth, so the remote command can run forever without blocking the caller.
         subprocess.run(
-            ["ssh", ssh_host,
-             f"cd {REMOTE_DIR} && nohup python3 -m http.server {http_port} > http.log 2>&1 & disown"],
-            check=True,
+            ["ssh", "-f", ssh_host, f"cd {REMOTE_DIR} && python3 -m http.server {http_port} > http.log 2>&1"],
+            check=True, timeout=SSH_TIMEOUT,
         )
-        time.sleep(1)
-    out = subprocess.run(["ssh", ssh_host, "hostname -I"], capture_output=True, text=True, check=True)
+        time.sleep(1.5)
+    out = subprocess.run(["ssh", ssh_host, "hostname -I"], capture_output=True, text=True,
+                          check=True, timeout=SSH_TIMEOUT)
     ip = out.stdout.split()[0]
     return f"http://{ip}:{http_port}/{remote_name}"
 
 
 def stop_remote_server(ssh_host, http_port):
-    subprocess.run(["ssh", ssh_host, f"pkill -f 'http.server {http_port}'"], check=False)
+    subprocess.run(["ssh", ssh_host, f"pkill -f 'http.server {http_port}'"], check=False, timeout=SSH_TIMEOUT)
 
 
 # ---------- local mic recording ----------
@@ -289,15 +298,21 @@ def save_wav(path, sr, data):
 
 # ---------- wizard steps ----------
 
-async def pick_target(client):
-    """Pick ONE existing player/group to test — never create or change grouping via the API.
+_CREATE_NEW_GROUP = object()  # sentinel menu entry
 
-    Joining two arbitrary players with players/cmd/group only works within one protocol
-    family; a mixed-protocol pair (e.g. a Sendspin TV + a Cast speaker) hung indefinitely
-    when tried that way (see docs/experiment-2026-12-27.md). The right target for mixed
-    protocols is an existing MA group/Universal Group — one of the "A + B" entries already
-    in the list — which the recording's two-peak matched filter can still tell apart without
-    the script ever needing to know in advance which member is "first".
+
+async def pick_target(client):
+    """Pick a player/group to test: an existing multi-speaker group, or create a temporary
+    one on demand from two individual speakers.
+
+    Joining two arbitrary players live with players/cmd/group only works within one protocol
+    family; a mixed-protocol pair (e.g. a Sendspin TV + a Cast speaker) hung indefinitely when
+    tried that way (see docs/experiment-2026-12-27.md). create_group_player(provider=
+    "universal_group", ...) is the mechanism MA itself uses for the existing "A + B" combo
+    entries (confirmed against the real server: every one of them reports
+    provider="universal_group") and works across protocols without that hang. Returns
+    (target_player, created_by_us) — if created_by_us, the caller should remove_group_player()
+    it when done.
     """
     all_players = list(client.players)
     if not all_players:
@@ -311,20 +326,37 @@ async def pick_target(client):
         print(f"\n(hiding {len(unavailable)} unavailable/offline player(s), not shown below: "
               f"{', '.join(p.name for p in unavailable)})")
 
-    def label(p):
-        # disambiguate same-named players (MA can list duplicates/stale registrations)
+    def label(item):
+        if item is _CREATE_NEW_GROUP:
+            return "-- create a new temporary group from two individual speakers --"
+        p = item
         name = f"{p.name} [{p.player_id}]" if sum(1 for q in players if q.name == p.name) > 1 else p.name
         n_members = len(set(p.group_members) | set(p.static_group_members))
         return f"{name}  ({n_members} member(s))" if n_members else name
 
-    print("\nAvailable players/groups — pick one that already contains >= 2 speakers")
-    print("(a '+' or 'A + B' named entry), not two separate single speakers:")
-    target = await choose(players, label, "Pick the group/player to test")
-    n_members = len(set(target.group_members) | set(target.static_group_members))
-    if n_members < 1:
-        print(f"\nWARNING: {target.name} doesn't report any group members — "
-              "this may be a single speaker with nothing to compare against.")
-    return target
+    print("\nAvailable players/groups:")
+    choice = await choose(players + [_CREATE_NEW_GROUP], label, "Pick the group/player to test")
+
+    if choice is not _CREATE_NEW_GROUP:
+        n_members = len(set(choice.group_members) | set(choice.static_group_members))
+        if n_members < 1:
+            print(f"\nWARNING: {choice.name} doesn't report any group members — "
+                  "this may be a single speaker with nothing to compare against.")
+        return choice, False
+
+    individuals = [p for p in players if not (p.group_members or p.static_group_members)]
+    if len(individuals) < 2:
+        raise SystemExit("fewer than 2 individual speakers available to combine")
+    print("\nPick two speakers to combine into a temporary test group:")
+    a = await choose(individuals, lambda p: p.name, "First speaker")
+    rest = [p for p in individuals if p.player_id != a.player_id]
+    b = await choose(rest, lambda p: p.name, "Second speaker")
+    group_name = f"MassDroid Sync Test ({a.name} + {b.name})"
+    print(f"\nCreating temporary group '{group_name}'...")
+    new_group = await client.players.create_group_player("universal_group", group_name,
+                                                           [a.player_id, b.player_id])
+    await asyncio.sleep(1)
+    return new_group, True
 
 
 async def pick_mic():
@@ -376,8 +408,16 @@ async def main_async(args):
         listen_task = asyncio.create_task(client.start_listening(ready))
         await ready.wait()
 
-        target = await pick_target(client)
+        target, created_by_us = await pick_target(client)
         print(f"\nTesting on: {target.name}")
+
+        async def cleanup_group():
+            if created_by_us:
+                try:
+                    await client.players.remove_group_player(target.player_id)
+                    print(f"Removed temporary group '{target.name}'")
+                except Exception as e:
+                    print(f"Warning: could not remove temporary group '{target.name}': {e}")
 
         mic_idx = await pick_mic()
         sr = args.samplerate
@@ -404,6 +444,7 @@ async def main_async(args):
         if not rows or len(rows[0]["peak_times_s"].split(";")) < 2:
             print("\nCalibration did NOT detect two distinct speaker peaks.")
             print("Check mic placement/gain, or that both speakers are audibly playing, then rerun.")
+            await cleanup_group()
             listen_task.cancel()
             return
         print(f"Calibration OK — detected skew {rows[0]['pairwise_deltas_ms']} ms\n")
@@ -444,6 +485,7 @@ async def main_async(args):
             await client.players.stop(target.player_id)
         except Exception:
             pass
+        await cleanup_group()
         listen_task.cancel()
 
     stop_remote_server(args.ma_ssh_host, args.http_port)
