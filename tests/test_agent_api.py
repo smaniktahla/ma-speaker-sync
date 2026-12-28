@@ -167,3 +167,10 @@ def test_the_users_own_numbers_get_a_concrete_reduction():
     speech = {"rms_dbfs": -18.1, "peak_dbfs": -1.5, "dc_percent": 0.0, "clipped_percent": 0.0}
     text = " ".join(agent.verdict(quiet, speech))
     assert "LOWER the gain by about 16 dB" in text and "Mic Boost" in text
+
+
+def test_a_modest_gap_between_voice_and_room_noise_is_not_a_reason_to_change_anything():
+    """The user's real numbers after adjusting: quiet -44.6, voice peak -10.9, only 17 dB apart. That is good."""
+    quiet = {"rms_dbfs": -44.6, "peak_dbfs": -32.4, "dc_percent": 0.0, "clipped_percent": 0.0}
+    speech = {"rms_dbfs": -27.4, "peak_dbfs": -10.9, "dc_percent": 0.0, "clipped_percent": 0.0}
+    assert "GAIN IS GOOD" in " ".join(agent.verdict(quiet, speech))

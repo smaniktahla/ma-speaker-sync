@@ -108,7 +108,7 @@ def verdict(quiet: dict, speech: dict) -> list[str]:
     out = []
     snr = speech["rms_dbfs"] - quiet["rms_dbfs"]
     out.append(f"Quiet room {quiet['rms_dbfs']:.0f} dBFS (aim for about -60 to -45), your voice peaks at {speech['peak_dbfs']:.0f} dBFS "
-               f"(aim for about -20 to -6), {snr:.0f} dB between them.")
+               f"(aim for about -20 to -6).")
     too_loud = speech["clipped_percent"] > 0.05 or speech["peak_dbfs"] > -3.0 or quiet["rms_dbfs"] > -40
     if too_loud:
         down = max(quiet["rms_dbfs"] - QUIET_TARGET_DBFS, speech["peak_dbfs"] - SPEECH_PEAK_TARGET_DBFS, 3.0)
@@ -117,9 +117,6 @@ def verdict(quiet: dict, speech: dict) -> list[str]:
     elif speech["peak_dbfs"] < -30 or quiet["rms_dbfs"] < -75:
         up = SPEECH_PEAK_TARGET_DBFS - speech["peak_dbfs"]
         out.append(f"-> RAISE the gain by about {max(up, 3):.0f} dB (Mic Boost, then Capture), or pick another input with --device.")
-    elif snr < 20:
-        out.append("-> The levels are fine but your voice is not far above the room's noise. Move the laptop closer to the "
-                   "sound or reduce noise nearby (fan, fridge).")
     else:
         out.append("-> GAIN IS GOOD. You can start the agent.")
     return out
