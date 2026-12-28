@@ -289,7 +289,16 @@ def save_wav(path, sr, data):
 
 # ---------- wizard steps ----------
 
-async def pick_speakers(client):
+async def pick_target(client):
+    """Pick ONE existing player/group to test — never create or change grouping via the API.
+
+    Joining two arbitrary players with players/cmd/group only works within one protocol
+    family; a mixed-protocol pair (e.g. a Sendspin TV + a Cast speaker) hung indefinitely
+    when tried that way (see docs/experiment-2026-12-27.md). The right target for mixed
+    protocols is an existing MA group/Universal Group — one of the "A + B" entries already
+    in the list — which the recording's two-peak matched filter can still tell apart without
+    the script ever needing to know in advance which member is "first".
+    """
     all_players = list(client.players)
     if not all_players:
         raise SystemExit("no players found on this Music Assistant server")
@@ -304,15 +313,18 @@ async def pick_speakers(client):
 
     def label(p):
         # disambiguate same-named players (MA can list duplicates/stale registrations)
-        if sum(1 for q in players if q.name == p.name) > 1:
-            return f"{p.name} [{p.player_id}]"
-        return p.name
+        name = f"{p.name} [{p.player_id}]" if sum(1 for q in players if q.name == p.name) > 1 else p.name
+        n_members = len(set(p.group_members) | set(p.static_group_members))
+        return f"{name}  ({n_members} member(s))" if n_members else name
 
-    print("\nAvailable players/groups:")
-    baseline = await choose(players, label, "Pick BASELINE speaker (speaker 1)")
-    rest = [p for p in players if p.player_id != baseline.player_id]
-    comparison = await choose(rest, label, "Pick COMPARISON speaker (speaker 2)")
-    return baseline, comparison
+    print("\nAvailable players/groups — pick one that already contains >= 2 speakers")
+    print("(a '+' or 'A + B' named entry), not two separate single speakers:")
+    target = await choose(players, label, "Pick the group/player to test")
+    n_members = len(set(target.group_members) | set(target.static_group_members))
+    if n_members < 1:
+        print(f"\nWARNING: {target.name} doesn't report any group members — "
+              "this may be a single speaker with nothing to compare against.")
+    return target
 
 
 async def pick_mic():
@@ -364,17 +376,11 @@ async def main_async(args):
         listen_task = asyncio.create_task(client.start_listening(ready))
         await ready.wait()
 
-        baseline, comparison = await pick_speakers(client)
-        print(f"\nBaseline (speaker 1): {baseline.name}")
-        print(f"Comparison (speaker 2): {comparison.name}")
+        target = await pick_target(client)
+        print(f"\nTesting on: {target.name}")
 
         mic_idx = await pick_mic()
         sr = args.samplerate
-
-        print(f"\nGrouping {comparison.name} into "
-              f"{baseline.name}'s group...")
-        await client.players.group(comparison.player_id, baseline.player_id)
-        await asyncio.sleep(1)
 
         # calibration round-trip: a single chirp on the group, check it's detectable.
         # Track must be >= MIN_TRACK_SECONDS and tagged, or MA treats the URL as a
@@ -390,7 +396,7 @@ async def main_async(args):
         tag_as_flac(calib_wav_local, calib_flac, "MassDroid Sync Calibration")
         calib_url = deploy_and_serve(args.ma_ssh_host, calib_flac, "calib.flac", args.http_port, first_call=False)
         print("Running calibration chirp on the group...")
-        calib_rec = await run_one_pass(client, baseline.player_id, calib_url, mic_idx, sr, MIN_TRACK_SECONDS)
+        calib_rec = await run_one_pass(client, target.player_id, calib_url, mic_idx, sr, MIN_TRACK_SECONDS)
         calib_wav = out_dir / "calib_recording.wav"
         save_wav(calib_wav, sr, calib_rec)
         rows, deltas = analyze(str(calib_wav), str(chirp_ref), interval=MIN_TRACK_SECONDS,
@@ -398,7 +404,6 @@ async def main_async(args):
         if not rows or len(rows[0]["peak_times_s"].split(";")) < 2:
             print("\nCalibration did NOT detect two distinct speaker peaks.")
             print("Check mic placement/gain, or that both speakers are audibly playing, then rerun.")
-            await client.players.ungroup(comparison.player_id)
             listen_task.cancel()
             return
         print(f"Calibration OK — detected skew {rows[0]['pairwise_deltas_ms']} ms\n")
@@ -422,7 +427,7 @@ async def main_async(args):
 
             print(f"\n[run {i+1}/{args.runs}] playing "
                   f"{Path(music).name if music else '(chirps only)'}...")
-            rec = await run_one_pass(client, baseline.player_id, url, mic_idx, sr, run_duration)
+            rec = await run_one_pass(client, target.player_id, url, mic_idx, sr, run_duration)
             rec_wav = out_dir / f"run_{i}_recording.wav"
             save_wav(rec_wav, sr, rec)
 
@@ -436,10 +441,9 @@ async def main_async(args):
                 print(f"  run {i+1}: no peaks detected")
 
         try:
-            await client.players.stop(baseline.player_id)
+            await client.players.stop(target.player_id)
         except Exception:
             pass
-        await client.players.ungroup(comparison.player_id)
         listen_task.cancel()
 
     stop_remote_server(args.ma_ssh_host, args.http_port)

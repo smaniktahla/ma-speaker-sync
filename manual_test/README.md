@@ -28,10 +28,17 @@ interpreter's packages instead.
 Reuses the MA token at `~/.config/ma-ytmusic/token` if present (same convention as
 `scripts/exp_trial.py`); otherwise logs in interactively once and saves its own token.
 
-Walks through: pick a baseline speaker and a comparison speaker from MA's player list, groups them,
-picks and calibrates a local mic, then plays and records several passes (default 4, rotating through
-`--music` files, or a bundled public-domain track fetched from GitHub by default) to report the
-inter-speaker skew and whether it's consistent run to run.
+Walks through: pick ONE existing player/group that already contains >= 2 speakers (an "A + B"
+entry, shown with its member count) — never two separate individual players. Dynamically joining
+two arbitrary players via `players/cmd/group` only works within one protocol family; trying it on
+a mixed-protocol pair (e.g. a Sendspin TV + a Cast speaker) hung indefinitely (see
+`docs/experiment-2026-12-27.md`, which already found this: mixed protocols need an existing
+group/Universal Group, not ad hoc pairing). The matched filter doesn't need to know in advance
+which member is "first" — it just finds however many distinct chirp arrivals are in the recording.
+
+Then picks and calibrates a local mic, and plays/records several passes (default 4, rotating
+through `--music` files, or a bundled public-domain track fetched from GitHub by default) to
+report the inter-speaker skew and whether it's consistent run to run.
 
 Test tracks are padded to >= 32s and tagged (artist/title/album) before being served to MA — a URL
 under ~30s or without tags gets classified as a `sound_effect` and cut off at ~15ms with no audio,
