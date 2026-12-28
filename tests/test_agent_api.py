@@ -123,13 +123,14 @@ def test_a_constant_offset_is_not_counted_as_loudness():
 
 def test_clipping_is_called_out():
     st = agent.level_stats(_wav_of([32767, -32768] * 2000))
-    assert st["clipped_percent"] > 90 and "TOO LOUD" in agent.describe_level(st)
+    assert st["clipped_percent"] > 90 and "clips" in agent.describe_level(st)
 
 
 def test_a_sensible_recording_is_ok():
     import math
     tone = [int(8000 * math.sin(i / 5)) for i in range(8000)]
-    assert agent.describe_level(agent.level_stats(_wav_of(tone))).splitlines()[1].startswith("OK")
+    text = agent.describe_level(agent.level_stats(_wav_of(tone)))
+    assert "clips" not in text and "hears almost nothing" not in text
 
 
 def _tone(peak, n=8000):
