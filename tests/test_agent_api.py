@@ -75,12 +75,16 @@ def test_agent_round_trip_over_http_with_a_token():
 
 
 def test_level_meter_needs_no_numpy_and_reads_levels():
-    assert -100 < agent.level_dbfs(fake_wav(0.2)) < -60          # a faint constant
+    import array as arr
+    # a square wave of +-0.5 full scale has an RMS of 0.5, which is -6.02 dBFS
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\x00\x40" * 800)   # 0.5 full scale
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+        w.writeframes(arr.array("h", [16384, -16384] * 400).tobytes())
     assert agent.level_dbfs(buf.getvalue()) == pytest.approx(-6.02, abs=0.05)
-    assert agent.level_dbfs(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80>\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00") == -120.0
+    empty = (b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80>\x00\x00"
+             b"\x02\x00\x10\x00data\x00\x00\x00\x00")
+    assert agent.level_dbfs(empty) == -120.0
 
 
 def test_without_sounddevice_it_records_through_arecord(monkeypatch):
