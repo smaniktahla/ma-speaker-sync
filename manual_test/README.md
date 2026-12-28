@@ -38,9 +38,18 @@ that hung indefinitely on a mixed-protocol pair (a Sendspin TV + a Cast speaker)
 hoc pairing. The matched filter doesn't need to know in advance which member is "first" — it just
 finds however many distinct chirp arrivals are in the recording.
 
-Then picks and calibrates a local mic, and plays/records several passes (default 4, rotating
-through `--music` files, or a bundled public-domain track fetched from GitHub by default) to
-report the inter-speaker skew and whether it's consistent run to run.
+Then picks a local mic — but only after actually probing every candidate device with a real
+open+record attempt (mono, then stereo; up to 5s each). A device that merely *claims* support
+(via `sounddevice.query_devices()`) is not trusted: on one real laptop, PipeWire's "pipewire" and
+"default" virtual devices both failed immediately with `PortAudioError: Invalid number of
+channels` despite reporting 128 max input channels, while the real hardware device worked but
+only in stereo (downmixed to mono afterward). `.monitor` devices (PipeWire/Pulse loopback-of-
+output, never a real mic) are excluded by name before probing even starts. Only devices that
+actually passed the probe are offered in the menu.
+
+Then calibrates ambient noise, and plays/records several passes (default 4, rotating through
+`--music` files, or a bundled public-domain track fetched from GitHub by default) to report the
+inter-speaker skew and whether it's consistent run to run.
 
 Test tracks are padded to >= 32s and tagged (artist/title/album) before being served to MA — a URL
 under ~30s or without tags gets classified as a `sound_effect` and cut off at ~15ms with no audio,

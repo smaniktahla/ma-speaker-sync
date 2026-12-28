@@ -263,33 +263,35 @@ def stop_remote_server(ssh_host, http_port):
 
 # ---------- local mic recording ----------
 
-def record_seconds(device_idx, seconds, target_sr):
+def record_seconds(device_idx, seconds, target_sr, channels=1):
     import sounddevice as sd
     dev_info = sd.query_devices(device_idx)
     dev_sr = int(dev_info["default_samplerate"])
     try:
-        buf = sd.rec(int(seconds * target_sr), samplerate=target_sr, channels=1,
+        buf = sd.rec(int(seconds * target_sr), samplerate=target_sr, channels=channels,
                      device=device_idx, dtype="float32")
         sd.wait()
-        return buf[:, 0], target_sr
+        return (buf.mean(axis=1) if channels > 1 else buf[:, 0]), target_sr
     except Exception:
-        buf = sd.rec(int(seconds * dev_sr), samplerate=dev_sr, channels=1,
+        buf = sd.rec(int(seconds * dev_sr), samplerate=dev_sr, channels=channels,
                       device=device_idx, dtype="float32")
         sd.wait()
-        n_target = int(len(buf) * target_sr / dev_sr)
-        return resample(buf[:, 0], n_target), target_sr
+        mono = buf.mean(axis=1) if channels > 1 else buf[:, 0]
+        n_target = int(len(mono) * target_sr / dev_sr)
+        return resample(mono, n_target), target_sr
 
 
-def start_recording(device_idx, seconds, target_sr):
+def start_recording(device_idx, seconds, target_sr, channels=1):
     """Non-blocking: returns (sd_module, frames) ; call finish_recording() after."""
     import sounddevice as sd
-    frames = sd.rec(int(seconds * target_sr), samplerate=target_sr, channels=1,
+    frames = sd.rec(int(seconds * target_sr), samplerate=target_sr, channels=channels,
                      device=device_idx, dtype="float32")
     return sd, frames
 
 
-def finish_recording(sd_module):
+def finish_recording(sd_module, frames):
     sd_module.wait()
+    return frames.mean(axis=1) if frames.shape[1] > 1 else frames[:, 0]
 
 
 def save_wav(path, sr, data):
@@ -359,18 +361,69 @@ async def pick_target(client):
     return new_group, True
 
 
-async def pick_mic():
+PROBE_DURATION = 0.3  # seconds captured per probe attempt
+PROBE_TIMEOUT = 5.0   # per attempt — a PipeWire/ALSA device that hangs on open is excluded, not waited on
+
+
+def _is_monitor_device(name):
+    # PipeWire/PulseAudio loopback-of-output naming convention — not a real mic, ever
+    return name.lower().endswith(".monitor")
+
+
+async def probe_device(idx, sr):
+    """Actually try to open and record a tiny capture — don't trust what the device claims
+    it supports. Tries mono then stereo (some codecs/drivers only do one or the other, and
+    PipeWire's ALSA-plugin nodes can hang or fail unpredictably per device). Returns the
+    channel count that worked, or None if every attempt errored or timed out."""
+    loop = asyncio.get_running_loop()
+    for channels in (1, 2):
+        try:
+            await loop.run_in_executor(
+                None, _run_with_timeout, record_seconds, (idx, PROBE_DURATION, sr, channels), PROBE_TIMEOUT)
+            return channels
+        except Exception:
+            continue
+    return None
+
+
+async def pick_mic(sr):
     import sounddevice as sd
     devices = sd.query_devices()
-    inputs = [(i, d) for i, d in enumerate(devices) if d["max_input_channels"] > 0]
-    if not inputs:
-        raise SystemExit("no audio input devices found on this host — run this script on the "
-                          "machine with the mic you want to use")
-    print("\nAvailable input devices:")
-    idx = await choose(inputs, lambda item: f"{item[1]['name']} ({item[1]['max_input_channels']} ch, "
-                                       f"{int(item[1]['default_samplerate'])} Hz)",
-                 "Pick microphone")
-    return idx[0]
+    all_inputs = [(i, d) for i, d in enumerate(devices) if d["max_input_channels"] > 0]
+    monitors = [d["name"] for i, d in all_inputs if _is_monitor_device(d["name"])]
+    candidates = [(i, d) for i, d in all_inputs if not _is_monitor_device(d["name"])]
+    if monitors:
+        print(f"\n(hiding {len(monitors)} monitor/loopback device(s) — not a real mic: "
+              f"{', '.join(monitors)})")
+    if not candidates:
+        raise SystemExit("no non-loopback audio input devices found on this host — run this "
+                          "script on the machine with the mic you want to use")
+
+    print(f"\nProbing {len(candidates)} candidate input device(s) (an open+record attempt, "
+          f"up to {PROBE_TIMEOUT:.0f}s each — devices that claim support but don't actually "
+          f"work are excluded, not just listed)...")
+    working = []
+    for i, d in candidates:
+        channels = await probe_device(i, sr)
+        if channels is not None:
+            working.append((i, d, channels))
+            print(f"  [ok]   {d['name']} (opens with {channels} ch)")
+        else:
+            print(f"  [skip] {d['name']} (errored or didn't respond)")
+
+    if not working:
+        raise SystemExit(
+            "No input device could actually be opened for recording on this host.\n"
+            "Diagnose with:\n"
+            "  python3 -c \"import sounddevice as sd; print(sd.query_hostapis())\"\n"
+            "  arecord -l"
+        )
+
+    print("\nWorking input devices:")
+    choice = await choose(working, lambda item: f"{item[1]['name']} ({item[2]} ch, "
+                                                  f"{int(item[1]['default_samplerate'])} Hz)",
+                           "Pick microphone")
+    return choice[0], choice[2]
 
 
 RECORDING_TIMEOUT_MARGIN = 15.0  # seconds beyond the requested duration before giving up
@@ -422,12 +475,13 @@ def _run_with_timeout(fn, args, timeout):
     return value
 
 
-async def calibrate(mic_idx, target_sr, ssh_host, http_port, client_run_calib_play):
+async def calibrate(mic_idx, channels, target_sr, ssh_host, http_port, client_run_calib_play):
     print("\nCalibrating: measuring ambient noise (stay quiet for 2s)...")
     loop = asyncio.get_running_loop()
     try:
         noise, sr = await loop.run_in_executor(
-            None, _run_with_timeout, record_seconds, (mic_idx, 2.0, target_sr), 2.0 + RECORDING_TIMEOUT_MARGIN)
+            None, _run_with_timeout, record_seconds, (mic_idx, 2.0, target_sr, channels),
+            2.0 + RECORDING_TIMEOUT_MARGIN)
     except TimeoutError:
         raise SystemExit(_RECORDING_TIMEOUT_MSG.format(elapsed=2.0 + RECORDING_TIMEOUT_MARGIN, expected=2.0))
     noise_rms = float(np.sqrt(np.mean(noise ** 2)))
@@ -438,20 +492,19 @@ async def calibrate(mic_idx, target_sr, ssh_host, http_port, client_run_calib_pl
     return noise_rms
 
 
-async def run_one_pass(client, leader_id, url, mic_idx, sr, run_duration):
+async def run_one_pass(client, leader_id, url, mic_idx, channels, sr, run_duration):
     record_duration = LEAD_IN + run_duration + TAIL
-    sd_module, frames = start_recording(mic_idx, record_duration, sr)
+    sd_module, frames = start_recording(mic_idx, record_duration, sr, channels)
     await asyncio.sleep(LEAD_IN)
     await client.player_queues.play_media(leader_id, url)
     await asyncio.sleep(record_duration - LEAD_IN)
     loop = asyncio.get_running_loop()
     try:
-        await loop.run_in_executor(
-            None, _run_with_timeout, finish_recording, (sd_module,), RECORDING_TIMEOUT_MARGIN)
+        return await loop.run_in_executor(
+            None, _run_with_timeout, finish_recording, (sd_module, frames), RECORDING_TIMEOUT_MARGIN)
     except TimeoutError:
         raise SystemExit(_RECORDING_TIMEOUT_MSG.format(
             elapsed=record_duration + RECORDING_TIMEOUT_MARGIN, expected=record_duration))
-    return frames[:, 0]
 
 
 async def main_async(args):
@@ -478,8 +531,8 @@ async def main_async(args):
                 except Exception as e:
                     print(f"Warning: could not remove temporary group '{target.name}': {e}")
 
-        mic_idx = await pick_mic()
         sr = args.samplerate
+        mic_idx, mic_channels = await pick_mic(sr)
 
         # calibration round-trip: a single chirp on the group, check it's detectable.
         # Track must be >= MIN_TRACK_SECONDS and tagged, or MA treats the URL as a
@@ -490,12 +543,12 @@ async def main_async(args):
         generate_track(str(calib_wav_local), str(chirp_ref), duration=MIN_TRACK_SECONDS,
                         interval=MIN_TRACK_SECONDS, samplerate=sr)
         deploy_and_serve(args.ma_ssh_host, chirp_ref, "chirp_ref.wav", args.http_port, first_call=True)
-        await calibrate(mic_idx, sr, args.ma_ssh_host, args.http_port, None)
+        await calibrate(mic_idx, mic_channels, sr, args.ma_ssh_host, args.http_port, None)
 
         tag_as_flac(calib_wav_local, calib_flac, "MassDroid Sync Calibration")
         calib_url = deploy_and_serve(args.ma_ssh_host, calib_flac, "calib.flac", args.http_port, first_call=False)
         print("Running calibration chirp on the group...")
-        calib_rec = await run_one_pass(client, target.player_id, calib_url, mic_idx, sr, MIN_TRACK_SECONDS)
+        calib_rec = await run_one_pass(client, target.player_id, calib_url, mic_idx, mic_channels, sr, MIN_TRACK_SECONDS)
         calib_wav = out_dir / "calib_recording.wav"
         save_wav(calib_wav, sr, calib_rec)
         rows, deltas = analyze(str(calib_wav), str(chirp_ref), interval=MIN_TRACK_SECONDS,
@@ -527,7 +580,7 @@ async def main_async(args):
 
             print(f"\n[run {i+1}/{args.runs}] playing "
                   f"{Path(music).name if music else '(chirps only)'}...")
-            rec = await run_one_pass(client, target.player_id, url, mic_idx, sr, run_duration)
+            rec = await run_one_pass(client, target.player_id, url, mic_idx, mic_channels, sr, run_duration)
             rec_wav = out_dir / f"run_{i}_recording.wav"
             save_wav(rec_wav, sr, rec)
 
