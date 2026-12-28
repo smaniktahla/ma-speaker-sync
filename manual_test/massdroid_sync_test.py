@@ -141,11 +141,17 @@ ASSET_CACHE_DIR = Path.home() / ".cache" / "mass-sync-test"
 
 # ---------- small menu helper ----------
 
-def choose(items, label_fn, prompt):
+async def ainput(prompt=""):
+    """input() run off-thread so it doesn't block the asyncio event loop — needed while a
+    websocket connection (MA client) must keep pumping reads/keepalives in the background."""
+    return await asyncio.get_running_loop().run_in_executor(None, input, prompt)
+
+
+async def choose(items, label_fn, prompt):
     for i, it in enumerate(items):
         print(f"  [{i}] {label_fn(it)}")
     while True:
-        raw = input(f"{prompt}: ").strip()
+        raw = (await ainput(f"{prompt}: ")).strip()
         if raw.isdigit() and 0 <= int(raw) < len(items):
             return items[int(raw)]
         print("invalid choice, try again")
@@ -288,13 +294,13 @@ async def pick_speakers(client):
     if not players:
         raise SystemExit("no players found on this Music Assistant server")
     print("\nAvailable players/groups:")
-    baseline = choose(players, lambda p: p.name, "Pick BASELINE speaker (speaker 1)")
+    baseline = await choose(players, lambda p: p.name, "Pick BASELINE speaker (speaker 1)")
     rest = [p for p in players if p.player_id != baseline.player_id]
-    comparison = choose(rest, lambda p: p.name, "Pick COMPARISON speaker (speaker 2)")
+    comparison = await choose(rest, lambda p: p.name, "Pick COMPARISON speaker (speaker 2)")
     return baseline, comparison
 
 
-def pick_mic():
+async def pick_mic():
     import sounddevice as sd
     devices = sd.query_devices()
     inputs = [(i, d) for i, d in enumerate(devices) if d["max_input_channels"] > 0]
@@ -302,15 +308,16 @@ def pick_mic():
         raise SystemExit("no audio input devices found on this host — run this script on the "
                           "machine with the mic you want to use")
     print("\nAvailable input devices:")
-    idx = choose(inputs, lambda item: f"{item[1]['name']} ({item[1]['max_input_channels']} ch, "
+    idx = await choose(inputs, lambda item: f"{item[1]['name']} ({item[1]['max_input_channels']} ch, "
                                        f"{int(item[1]['default_samplerate'])} Hz)",
                  "Pick microphone")
     return idx[0]
 
 
-def calibrate(mic_idx, target_sr, ssh_host, http_port, client_run_calib_play):
+async def calibrate(mic_idx, target_sr, ssh_host, http_port, client_run_calib_play):
     print("\nCalibrating: measuring ambient noise (stay quiet for 2s)...")
-    noise, sr = record_seconds(mic_idx, 2.0, target_sr)
+    loop = asyncio.get_running_loop()
+    noise, sr = await loop.run_in_executor(None, record_seconds, mic_idx, 2.0, target_sr)
     noise_rms = float(np.sqrt(np.mean(noise ** 2)))
     peak = float(np.max(np.abs(noise)))
     print(f"  ambient noise RMS={noise_rms:.5f}, peak={peak:.5f}")
@@ -346,7 +353,7 @@ async def main_async(args):
         print(f"\nBaseline (speaker 1): {baseline.name}")
         print(f"Comparison (speaker 2): {comparison.name}")
 
-        mic_idx = pick_mic()
+        mic_idx = await pick_mic()
         sr = args.samplerate
 
         print(f"\nGrouping {comparison.name} into "
@@ -363,7 +370,7 @@ async def main_async(args):
         generate_track(str(calib_wav_local), str(chirp_ref), duration=MIN_TRACK_SECONDS,
                         interval=MIN_TRACK_SECONDS, samplerate=sr)
         deploy_and_serve(args.ma_ssh_host, chirp_ref, "chirp_ref.wav", args.http_port, first_call=True)
-        calibrate(mic_idx, sr, args.ma_ssh_host, args.http_port, None)
+        await calibrate(mic_idx, sr, args.ma_ssh_host, args.http_port, None)
 
         tag_as_flac(calib_wav_local, calib_flac, "MassDroid Sync Calibration")
         calib_url = deploy_and_serve(args.ma_ssh_host, calib_flac, "calib.flac", args.http_port, first_call=False)
@@ -381,7 +388,7 @@ async def main_async(args):
             return
         print(f"Calibration OK — detected skew {rows[0]['pairwise_deltas_ms']} ms\n")
 
-        input(">>> Make the room quiet, then press Enter to run the full test... ")
+        await ainput(">>> Make the room quiet, then press Enter to run the full test... ")
 
         if args.music:
             music_files = [resolve_music_asset(m.strip()) for m in args.music.split(",")]
