@@ -99,3 +99,30 @@ def test_arecord_failure_gives_a_readable_error(monkeypatch):
     monkeypatch.setattr(agent.subprocess, "run", lambda cmd, **k: type("R", (), {"returncode": 1, "stdout": b"", "stderr": b"no soundcards found"})())
     with pytest.raises(RuntimeError, match="no soundcards found"):
         agent.record_wav(1.0)
+
+
+def _wav_of(samples):
+    import array as arr
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+        w.writeframes(arr.array("h", samples).tobytes())
+    return buf.getvalue()
+
+
+def test_a_constant_offset_is_not_counted_as_loudness():
+    silent_with_offset = _wav_of([12000] * 4000)                       # a dead-quiet signal riding on 37% DC
+    st = agent.level_stats(silent_with_offset)
+    assert st["rms_dbfs"] < -100 and st["dc_percent"] == pytest.approx(36.6, abs=0.2)
+    assert "harmless" in agent.describe_level(st)
+
+
+def test_clipping_is_called_out():
+    st = agent.level_stats(_wav_of([32767, -32768] * 2000))
+    assert st["clipped_percent"] > 90 and "TOO LOUD" in agent.describe_level(st)
+
+
+def test_a_sensible_recording_is_ok():
+    import math
+    tone = [int(8000 * math.sin(i / 5)) for i in range(8000)]
+    assert agent.describe_level(agent.level_stats(_wav_of(tone))).splitlines()[1].startswith("OK")

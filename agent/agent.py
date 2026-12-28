@@ -64,16 +64,41 @@ def record_wav(seconds: float, device=None, rate: int = SAMPLE_RATE) -> bytes:
     return _record_sounddevice(seconds, device, rate)
 
 
-def level_dbfs(wav: bytes) -> float:
+def level_stats(wav: bytes) -> dict:
+    """RMS and peak in dBFS with any constant offset (DC) removed, plus that offset and how much of the signal is clipped."""
     with wave.open(io.BytesIO(wav), "rb") as w:
         samples = array.array("h")
         samples.frombytes(w.readframes(w.getnframes()))
     if sys.byteorder == "big":
         samples.byteswap()
     if not samples:
-        return -120.0
-    rms = math.sqrt(sum(x * x for x in samples) / len(samples)) / 32768.0
-    return 20 * math.log10(max(rms, 1e-9))
+        return {"rms_dbfs": -120.0, "peak_dbfs": -120.0, "dc_percent": 0.0, "clipped_percent": 0.0}
+    n = len(samples)
+    mean = sum(samples) / n
+    rms = math.sqrt(sum((x - mean) ** 2 for x in samples) / n) / 32768.0
+    peak = max(abs(x - mean) for x in samples) / 32768.0
+    clipped = sum(1 for x in samples if abs(x) >= 32700) / n
+    db = lambda v: 20 * math.log10(max(v, 1e-9))  # noqa: E731
+    return {"rms_dbfs": db(rms), "peak_dbfs": db(peak), "dc_percent": 100 * abs(mean) / 32768.0, "clipped_percent": 100 * clipped}
+
+
+def level_dbfs(wav: bytes) -> float:
+    """RMS level in dBFS, ignoring any constant offset."""
+    return level_stats(wav)["rms_dbfs"]
+
+
+def describe_level(st: dict) -> str:
+    lines = [f"Level {st['rms_dbfs']:.1f} dBFS RMS, peak {st['peak_dbfs']:.1f} dBFS, constant offset {st['dc_percent']:.1f}%, "
+             f"clipped samples {st['clipped_percent']:.2f}%"]
+    if st["clipped_percent"] > 0.05 or st["peak_dbfs"] > -1.0:
+        lines.append("TOO LOUD: the recording clips. Lower Capture / Mic Boost in alsamixer (F4), then try again.")
+    elif st["rms_dbfs"] < -70:
+        lines.append("It hears almost nothing: raise Capture/Mic Boost, or choose another input with --device.")
+    else:
+        lines.append("OK. For a quiet room expect about -60 to -45 RMS; speech or a clap should peak around -20 to -6.")
+    if st["dc_percent"] > 10:
+        lines.append("(The large constant offset is harmless: the timing analysis removes it.)")
+    return "\n".join(lines)
 
 
 def run_agent(server: str, name: str, record=record_wav, token: str | None = None, stop=lambda: False,
@@ -123,8 +148,8 @@ def main() -> None:
             print("\nUse a card/device as: --device hw:CARD,DEV   (or --device default)")
         return
     if a.test_mic:
-        wav = record_wav(3.0, device)
-        print(f"Recorded 3 s. Level {level_dbfs(wav):.1f} dBFS (talk or clap: about -40 to -10 is good, below -70 means it hears nothing)")
+        print("Recording 3 s...")
+        print(describe_level(level_stats(record_wav(3.0, device))))
         return
     if not a.server:
         ap.error("--server is required")
