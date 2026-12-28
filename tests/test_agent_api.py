@@ -130,3 +130,31 @@ def test_a_sensible_recording_is_ok():
     import math
     tone = [int(8000 * math.sin(i / 5)) for i in range(8000)]
     assert agent.describe_level(agent.level_stats(_wav_of(tone))).splitlines()[1].startswith("OK")
+
+
+def _tone(peak, n=8000):
+    import math
+    return _wav_of([int(peak * math.sin(i / 3)) for i in range(n)])
+
+
+def _run_guided(quiet_wav, speech_wav):
+    recordings = iter([quiet_wav, speech_wav])
+    lines, prompts = [], []
+    agent.guided_mic_test(record=lambda s: next(recordings), prompt=prompts.append, say=lines.append, countdown=1,
+                          pause=lambda s: None)
+    return "\n".join(lines), prompts
+
+
+def test_guided_test_prompts_twice_and_says_the_gain_is_good():
+    out, prompts = _run_guided(_tone(20), _tone(9000))
+    assert len(prompts) == 2 and "STEP 1 of 2" in out and "STEP 2 of 2" in out
+    assert "GAIN IS GOOD" in out
+
+
+def test_guided_test_says_lower_when_the_voice_clips_or_the_quiet_room_is_loud():
+    assert "LOWER the gain: your voice is clipping" in _run_guided(_tone(20), _wav_of([32767, -32768] * 4000))[0]
+    assert "quiet room already reads loud" in _run_guided(_tone(9000), _tone(12000))[0]
+
+
+def test_guided_test_says_raise_when_it_barely_hears_you():
+    assert "RAISE the gain" in _run_guided(_tone(1), _tone(300))[0]

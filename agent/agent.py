@@ -101,6 +101,44 @@ def describe_level(st: dict) -> str:
     return "\n".join(lines)
 
 
+def verdict(quiet: dict, speech: dict) -> list[str]:
+    """What to do about the gain, from a silent recording and a speaking one."""
+    out = []
+    snr = speech["rms_dbfs"] - quiet["rms_dbfs"]
+    out.append(f"Speech is {snr:.0f} dB above the room's background (a gap of 25 dB or more is what we want).")
+    if speech["clipped_percent"] > 0.05 or speech["peak_dbfs"] > -1.0:
+        out.append("-> LOWER the gain: your voice is clipping. In alsamixer (F4) reduce Capture and Mic Boost.")
+    elif quiet["rms_dbfs"] > -40:
+        out.append("-> LOWER the gain: the quiet room already reads loud, so the input is amplifying its own noise.")
+    elif speech["peak_dbfs"] < -30 or quiet["rms_dbfs"] < -75:
+        out.append("-> RAISE the gain a little (Capture / Mic Boost in alsamixer), or pick another input with --device.")
+    elif snr < 25:
+        out.append("-> The mic works but the room is noisy or the gain is too low. Raise Capture a notch, or move closer.")
+    else:
+        out.append("-> GAIN IS GOOD. You can start the agent.")
+    return out
+
+
+def guided_mic_test(record=record_wav, prompt=input, say=print, countdown=3, pause=time.sleep) -> None:
+    """Two recordings, one silent and one spoken, then a verdict. Everything is injectable so it can be tested."""
+    results = []
+    steps = [("STEP 1 of 2: stay completely quiet", "Stay quiet (no talking, no typing)"),
+             ("STEP 2 of 2: speak normally", "Say \"hello hello\" at a normal volume, about where the speakers will be")]
+    for title, instruction in steps:
+        say(f"\n{title}")
+        prompt(f"  {instruction}. Press Enter to start... ")
+        for n in range(countdown, 0, -1):
+            say(f"  Recording in {n}...")
+            pause(1)
+        say("  Recording (3 s)...")
+        st = level_stats(record(3.0))
+        say("  " + describe_level(st).replace("\n", "\n  "))
+        results.append(st)
+    say("\nResult")
+    for line in verdict(*results):
+        say("  " + line)
+
+
 def run_agent(server: str, name: str, record=record_wav, token: str | None = None, stop=lambda: False,
               wait: float = 25.0, log=print) -> None:
     """Poll for jobs forever (or until stop() is true). ``record(seconds) -> wav bytes`` is injectable for tests."""
@@ -148,8 +186,7 @@ def main() -> None:
             print("\nUse a card/device as: --device hw:CARD,DEV   (or --device default)")
         return
     if a.test_mic:
-        print("Recording 3 s...")
-        print(describe_level(level_stats(record_wav(3.0, device))))
+        guided_mic_test(record=lambda secs: record_wav(secs, device))
         return
     if not a.server:
         ap.error("--server is required")
