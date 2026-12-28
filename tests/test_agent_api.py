@@ -74,6 +74,28 @@ def test_agent_round_trip_over_http_with_a_token():
         stop.set(); srv.shutdown(); srv.server_close()
 
 
-def test_level_meter_reads_silence_and_signal():
-    pytest.importorskip("numpy")
-    assert agent.level_dbfs(fake_wav(0.2)) > -100
+def test_level_meter_needs_no_numpy_and_reads_levels():
+    assert -100 < agent.level_dbfs(fake_wav(0.2)) < -60          # a faint constant
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\x00\x40" * 800)   # 0.5 full scale
+    assert agent.level_dbfs(buf.getvalue()) == pytest.approx(-6.02, abs=0.05)
+    assert agent.level_dbfs(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80>\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00") == -120.0
+
+
+def test_without_sounddevice_it_records_through_arecord(monkeypatch):
+    calls = []
+    monkeypatch.setitem(sys.modules, "sounddevice", None)                        # makes `import sounddevice` fail
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/bin/arecord")
+    monkeypatch.setattr(agent.subprocess, "run", lambda cmd, **k: calls.append(cmd) or type("R", (), {"returncode": 0, "stdout": fake_wav(0.1), "stderr": b""})())
+    out = agent.record_wav(2.0, device="hw:1,0")
+    assert out == fake_wav(0.1)
+    assert calls[0][:2] == ["arecord", "-q"] and "-D" in calls[0] and "hw:1,0" in calls[0] and "-d" in calls[0]
+
+
+def test_arecord_failure_gives_a_readable_error(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/bin/arecord")
+    monkeypatch.setattr(agent.subprocess, "run", lambda cmd, **k: type("R", (), {"returncode": 1, "stdout": b"", "stderr": b"no soundcards found"})())
+    with pytest.raises(RuntimeError, match="no soundcards found"):
+        agent.record_wav(1.0)
